@@ -62,8 +62,8 @@ Briefs sent with `agy_new_task`, `agy_send_message`, `codex_new_task`, `codex_se
 
 - `model_check: false` on a single call leaves the sentence and the line out for that turn; `true` turns them on even when `AGENT_BATON_MODEL_CHECK=0`.
 - Handoffs (`agy_handoff`, `handoff_to_claude`, or a dispatch the bridge treats as a handoff), council members and messages that expect no reply (`wait_for_reply: false`, `auto_notify: false`) never get the sentence.
-- The gateway record comes from `AGENT_BATON_MAGPIE_USAGE_PATH`, matched by the conversation's session id within the turn's time window. Without the log, or when the turn has no requests in it, the line says so and the reply is delivered as usual.
-- The latest result is kept on the task (`lastModelCheck`) and returned by the status tools and the transcript readers as `modelCheck`.
+- The gateway record comes from `AGENT_BATON_MAGPIE_USAGE_PATH`: requests with the conversation's session id inside the turn's time window, counting only those labeled as the target app (`codex`, `claude-desktop`, `claude`) or unlabeled. Without the log, or when the turn has no requests in it, the line says so and the reply is delivered as usual.
+- The latest result is kept on the task (`lastModelCheck`: verdict, reasons, the line, and the requested, self-reported and gateway model and effort, never the reply's wording) and returned by the status tools and the transcript readers as `modelCheck`. A turn without the check clears it; `codex_task_status` redoes it when the gateway logged the turn after the report went out.
 
 ## Codex speed tier
 

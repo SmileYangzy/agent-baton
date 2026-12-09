@@ -40,6 +40,7 @@ import {
   MODEL_CHECK_INSTRUCTION,
   appendModelCheckInstruction,
   asksForModelSelfReport,
+  buildModelCheck,
   parseSelfReport,
   resolveModelCheck,
   sameModel,
@@ -4378,6 +4379,7 @@ test("model check: the dispatch sentence, its off switch, and reading the reply'
   for (const brief of [
     "请说明当前模型的过拟合原因。",
     "train.py 开头加载模型。",
+    "回答第一句先解释模型为何过拟合。",
     "Rewrite the abstract so the first sentence introduces the model.",
   ]) assert.equal(asksForModelSelfReport(brief), false, brief);
 
@@ -4398,7 +4400,20 @@ test("model check: the dispatch sentence, its off switch, and reading the reply'
     assert.deepEqual([got?.model, got?.effort], [model, effort], reply);
   }
   assert.equal(parseSelfReport("好的，开始工作。"), null);
+  assert.equal(parseSelfReport("我无法核验自己的模型。派单要求 GPT-6.2 Sol。"), null, "a quoted request is not a self-report");
   assert.equal(parseSelfReport(`${"背景说明。".repeat(70)}我运行的是 gpt-6.2-sol。`), null, "only the head of the reply counts");
+
+  // One turn the gateway served at two efforts is not "consistent", even when the main record matches.
+  const mixed = buildModelCheck({
+    requestedModel: "gpt-6.2-sol", requestedEffort: "xhigh", replyContent: "我运行的是 gpt-6.2-sol，推理等级 xhigh。",
+    served: { requests: 3, groups: [
+      { scope: "main", served: "gpt-6.2-sol", effort: "xhigh", count: 2, okCount: 2 },
+      { scope: "main", served: "gpt-6.2-sol", effort: "low", count: 1, okCount: 1 },
+    ] },
+  });
+  assert.equal(mixed.verdict, "mismatch");
+  assert.deepEqual(mixed.reasons, ["网关本轮不止一种推理等级"]);
+  assert.deepEqual(mixed.selfReport, { model: "gpt-6.2-sol", effort: "xhigh" }, "the result keeps no reply wording");
 
   assert.equal(sameModel("GPT-6.2 Sol", "provider-a/gpt-6.2-sol"), true);
   assert.equal(sameModel("opus", "claude-opus-5-5"), true);
@@ -4502,6 +4517,10 @@ test("model check against real gateway records: consistent, inconsistent and no 
     assert.ok(agyReport.includes("设计文档没有问题。"));
     assert.equal((await ctrl.handleAction("task_status", { conversationId: agyCid })).modelCheck.verdict, "no_gateway_record");
     assert.equal((await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid })).modelCheck.verdict, "no_gateway_record");
+    // Reading only the user's turns returns no assistant wording, the model check included.
+    const userTurnsOnly = await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] });
+    assert.deepEqual(userTurnsOnly.modelCheck.selfReport, { model: "Gemini 4 Neon", effort: "xhigh" });
+    assert.ok(!JSON.stringify(userTurnsOnly).includes("我实际运行的模型是") && !JSON.stringify(userTurnsOnly).includes("设计文档没有问题"));
 
     // 4. A Claude worker asked for Opus, but its tab's requests went to gpt-6.2-sol (gateway label claude-desktop).
     await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "补单元测试。", cwd: dir, model: "claude-opus-5-5", effort: "max", mode: "background" });
@@ -4662,6 +4681,93 @@ test("model check: every dispatch tool of the three MCP servers takes model_chec
   } finally {
     for (const child of children) { try { child.kill(); } catch {} }
     await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("model check: only this turn's requests from this app count, results stay current, and a follow-up reads auto_notify under the send lock", async () => {
+  const dir = tempDir("baton-model-check-window-");
+  const usagePath = path.join(dir, "usage.jsonl");
+  const claudeOrigin = "2b2b2b2b-0000-4000-8000-000000000021";
+  const threadX = "01a30000-eeee-7eee-8eee-00000000000e";
+  const threadY = "01a30000-ffff-7fff-8fff-00000000000f";
+  const agyCid = "7b7b7b7b-0000-4000-8000-000000000021";
+  const t0 = Date.now() - 30 * 60_000;
+  const at = (minutes) => new Date(t0 + minutes * 60_000).toISOString();
+  const record = (o) => JSON.stringify({ provider: "provider-a", status: 200, ...o, native_session: o.session });
+  const append = (records) => fs.appendFileSync(usagePath, records.map(record).join("\n") + "\n", "utf8");
+  append([
+    { t: at(-10), agent: "codex", session: threadX, served: "gpt-6-luna", effort: "high" }, // before this turn
+    { t: at(1), agent: "claude-desktop", session: threadX, served: "claude-opus-5-5", effort: "max" }, // another client
+    { t: at(2), agent: "codex", session: threadX, served: "gpt-6.2-sol", effort: "xhigh" },
+    { t: at(1), agent: "claude-desktop", session: threadY, served: "claude-opus-5-5", effort: "max" },
+  ]);
+  const deliveries = [];
+  const execRuns = [];
+  const agyPrompts = [];
+  const ctrl = createBridgeController({
+    env: { ...process.env, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_MAGPIE_USAGE_PATH: usagePath, AGENT_BATON_MODEL_CHECK: "" },
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    deliverToClaude: async (sid, text, opts) => { deliveries.push({ sid, text }); return { delivered: true, msgId: opts?.msgId || "m", sessionId: sid }; },
+    runAgentApi: async (subArgs) => {
+      agyPrompts.push(subArgs.at(-1));
+      return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: agyCid } } }), stderr: "" };
+    },
+    launchCodexExec: (opts) => {
+      const threadId = opts.resumeThreadId || (execRuns.length === 0 ? threadX : threadY);
+      let finish;
+      const completion = new Promise((res) => { finish = res; });
+      execRuns.push({ prompt: opts.prompt, threadId, finish });
+      return { pid: 1, threadIdPromise: Promise.resolve(threadId), completion };
+    },
+    findCodexRollout: async () => null,
+    listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
+    resolveTranscript: () => null,
+    log: () => {},
+  });
+  const finish = async (run, output) => {
+    await ctrl.store.mutate((draft) => { draft.codexTasks[run.threadId].turnStartedAt = t0; });
+    run.finish({ ok: true, outcome: "completed", threadId: run.threadId, output, error: null });
+    await new Promise((r) => setTimeout(r, 60));
+  };
+  const dispatch = (extra = {}) => ctrl.handleAction("codex_new_task", {
+    originKind: "claude", claudeSessionId: claudeOrigin, prompt: "复核。", cwd: dir, model: "gpt-6.2-sol", reasoningEffort: "xhigh", mode: "exec", ...extra,
+  });
+  try {
+    // Thread X: the earlier turn's request and another client's request under the same id are left out.
+    await dispatch();
+    await finish(execRuns[0], "我实际运行的模型是 gpt-6.2-sol，推理等级 xhigh。");
+    assert.equal(deliveries.at(-1).text.split("\n")[1], "✅ 模型核对：一致 — 派单指定 gpt-6.2-sol / xhigh，自报 gpt-6.2-sol / xhigh，网关记录 gpt-6.2-sol / xhigh");
+    assert.ok(deliveries.at(-1).text.includes("- 实际服务: gpt-6.2-sol / xhigh（本轮 1 次请求全部如此"), deliveries.at(-1).text);
+
+    // Thread Y: only another client's request in the window, so there is no record for this turn yet.
+    await dispatch();
+    await finish(execRuns[1], "我实际运行的模型是 gpt-6.2-sol，推理等级 xhigh。");
+    assert.equal(deliveries.at(-1).text.split("\n")[1],
+      "❔ 模型核对：未核到网关记录 — 派单指定 gpt-6.2-sol / xhigh，自报 gpt-6.2-sol / xhigh，网关记录 未核到（网关日志里没有这一轮的请求）");
+    // The gateway logs the turn's request after the report went out: the status redoes the check and keeps it.
+    append([{ t: at(3), agent: "codex", session: threadY, served: "gpt-6.2-sol", effort: "xhigh" }]);
+    const refreshed = await ctrl.handleAction("codex_task_status", { codexThreadId: threadY });
+    assert.equal(refreshed.servedModel.latestTurn.primary.served, "gpt-6.2-sol");
+    assert.equal(refreshed.task.lastModelCheck.verdict, "match");
+    assert.equal(ctrl.store.getCodexTask(threadY).lastModelCheck.verdict, "match");
+
+    // A later turn sent without the check leaves no earlier result behind.
+    await ctrl.handleAction("codex_send_message", { originKind: "claude", claudeSessionId: claudeOrigin, codexThreadId: threadX, prompt: "再看一眼。", mode: "exec", modelCheck: false });
+    assert.equal(execRuns[2].prompt, "再看一眼。");
+    await finish(execRuns[2], "看过了。");
+    assert.match(deliveries.at(-1).text.split("\n")[1], /^- 标题: /);
+    assert.equal(ctrl.store.getCodexTask(threadX).lastModelCheck, undefined);
+
+    // Two follow-ups at once: the second inherits the first one's auto_notify=false, so nobody waits for its reply
+    // and it carries no sentence.
+    await ctrl.handleAction("new_task", { prompt: "复核设计。", cwd: dir, claudeSessionId: claudeOrigin });
+    await Promise.all([
+      ctrl.handleAction("send_message", { conversationId: agyCid, prompt: "第一条。", claudeSessionId: claudeOrigin, autoNotify: false }),
+      ctrl.handleAction("send_message", { conversationId: agyCid, prompt: "第二条。", claudeSessionId: claudeOrigin }),
+    ]);
+    assert.deepEqual(agyPrompts.slice(-2), ["第一条。", "第二条。"]);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

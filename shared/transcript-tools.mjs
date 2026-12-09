@@ -620,18 +620,22 @@ export function scanMagpieUsage(lookups, { usagePath, chunkBytes = 1 << 20, maxS
   return { entries, scannedBytes: scanned, usagePath, available };
 }
 
-// Group requests inside [sinceMs, untilMs] by (scope, served model, effort). scope is "main",
-// "subagent" (Claude subagents) or "kind:<x>" (auxiliary gateway kinds such as compact / collab_spawn).
-// The gateway and the broker share one clock, so one second of slack is enough; a wider slack would leak
-// the previous turn's last requests into a quick follow-up turn.
-export function summarizeServedEntries(entries, { sinceMs = null, untilMs = null, slackMs = 1_000 } = {}) {
+// Requests whose start time falls inside [sinceMs, untilMs]. The gateway and the broker share one clock, so one second of
+// slack is enough; a wider slack would leak the previous turn's last requests into a quick follow-up turn.
+export function entriesInWindow(entries, { sinceMs = null, untilMs = null, slackMs = 1_000 } = {}) {
   const lo = toMs(sinceMs);
   const hi = toMs(untilMs);
-  const inWin = (Array.isArray(entries) ? entries : []).filter((e) => {
+  return (Array.isArray(entries) ? entries : []).filter((e) => {
     if (lo === null && hi === null) return true;
     if (e.ms === null) return false;
     return (lo === null || e.ms >= lo - slackMs) && (hi === null || e.ms <= hi + slackMs);
   });
+}
+
+// Group requests inside [sinceMs, untilMs] by (scope, served model, effort). scope is "main",
+// "subagent" (Claude subagents) or "kind:<x>" (auxiliary gateway kinds such as compact / collab_spawn).
+export function summarizeServedEntries(entries, { sinceMs = null, untilMs = null, slackMs = 1_000 } = {}) {
+  const inWin = entriesInWindow(entries, { sinceMs, untilMs, slackMs });
   const groups = new Map();
   let ok = 0;
   let mainRequests = 0;

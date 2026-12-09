@@ -19,15 +19,15 @@ export function resolveModelCheck(explicit, env = process.env) {
   return typeof explicit === "boolean" ? explicit : isModelCheckEnabled(env);
 }
 
-// Wording that already asks the receiver to state the model it is running (this module's sentence or an equivalent
-// one). Kept narrow on purpose: a brief about training "the current model" must still get the sentence.
+// Wording that already asks the receiver to state the model it is running (this module's sentence or an equivalent one).
+// Each pattern needs the receiver itself ("你 / 自己 / 实际", "you are running") in it: a brief about training "the
+// current model", or one that wants the reply to open with an explanation of a model, must still get the sentence.
 const SELF_REPORT_REQUEST_RES = [
-  /(?:回复|回答|答复)[^。\n]{0,6}(?:第一句|首句|开头|第一行)[^。\n]{0,30}(?:模型|model)/i,
-  /(?:第一句|首句)[^。\n]{0,30}(?:模型|model)[^。\n]{0,12}(?:推理等级|推理强度|effort)/i,
+  /(?:回复|回答|答复)[^。\n]{0,6}(?:第一句|首句|开头|第一行)[^。\n]{0,30}(?:你|自己|实际)[^。\n]{0,12}(?:模型|model)/i,
   /(?:写出|写明|报出|报告|说明|注明|告诉我|声明|自报|先报)[^。\n]{0,8}(?:你|自己)[^。\n]{0,8}(?:运行|使用|调用|跑)(?:的)?(?:是)?(?:哪个|什么)?(?:模型|model)/i,
   /\b(?:state|report|name|tell\s+me|say|write|confirm|declare)\b[^.\n]{0,40}\bmodel\b[^.\n]{0,30}\byou(?:'re|\s+are)\s+(?:actually\s+|currently\s+|really\s+)?(?:running|using|on)\b/i,
   /\bwhich\s+model\s+you(?:'re|\s+are)\s+(?:actually\s+|currently\s+|really\s+)?(?:running|using)\b/i,
-  /\b(?:first|opening)\s+(?:sentence|line)\s+of\s+your\s+(?:reply|response|answer)\b[^\n]{0,80}\bmodel\b/i,
+  /\b(?:first|opening)\s+(?:sentence|line)\s+of\s+your\s+(?:reply|response|answer)\b[^\n]{0,80}\b(?:your|you)\b[^\n]{0,40}\bmodel\b/i,
 ];
 
 export function asksForModelSelfReport(text) {
@@ -195,6 +195,9 @@ function findEffort(text, skip = null) {
 }
 
 const SELF_REPORT_MAX_CHARS = 300;
+// A sentence that only repeats what the dispatch asked for ("派单要求 GPT-6.2 Sol。") is not a self-report.
+const QUOTES_REQUEST_RE = /派单|要求|指定|任务书|requested|asked\s+for|dispatch/i;
+const SPEAKS_FOR_ITSELF_RE = /我|本模型|实际|\bI\s+am\b|\bI'm\b|\bI\s+run|\brunning\b|\bactually\b/i;
 
 // The self-reported model and effort: the first sentence that names a model, within the first two non-empty lines
 // of the reply (a short "收到。" before it is fine). null when the reply names no model there.
@@ -213,6 +216,7 @@ export function parseSelfReport(text) {
     }
     if (start < line.length) sentences.push({ text: line.slice(start), offset: start });
     for (const s of sentences) {
+      if (QUOTES_REQUEST_RE.test(s.text) && !SPEAKS_FOR_ITSELF_RE.test(s.text)) continue;
       const mentions = findModelMentions(s.text);
       const pick = pickMention(s.text, mentions);
       if (!pick) continue;
@@ -224,7 +228,7 @@ export function parseSelfReport(text) {
       const effort = findEffort(s.text, [pick.start, pick.end])
         || findEffort(line, lineSkip)
         || suffixEffort;
-      return { model: pick.text, effort: effort || null, sentence: s.text.trim().slice(0, 200) };
+      return { model: pick.text, effort: effort || null };
     }
   }
   return null;
@@ -268,14 +272,17 @@ const VERDICT_HEAD = {
 const pairText = (model, effort) => `${model}${effort ? ` / ${effort}` : ""}`;
 
 // Compare the dispatch, the reply's self-report and the gateway record for one turn. Returns the verdict, the
-// reasons for a mismatch and the one-line summary that goes at the top of the report.
-export function buildModelCheck({ requestedModel = null, requestedEffort = null, replyContent = null, served = undefined } = {}) {
+// reasons for a mismatch and the one-line summary that goes at the top of the report. A stored result can be redone
+// against a newer gateway record by passing its `selfReport` instead of the reply text; the result never carries the
+// reply's own wording, only the model and effort taken from it.
+export function buildModelCheck({ requestedModel = null, requestedEffort = null, replyContent = null, selfReport: givenSelfReport = undefined, served = undefined } = {}) {
   const reqSplit = splitModelEffort(requestedModel);
   const requested = {
     model: reqSplit.model,
     effort: normalizeEffort(requestedEffort) || reqSplit.effort,
   };
-  const selfReport = parseSelfReport(replyContent);
+  const parsed = givenSelfReport !== undefined ? givenSelfReport : parseSelfReport(replyContent);
+  const selfReport = parsed?.model ? { model: parsed.model, effort: parsed.effort || null } : null;
   const gateway = gatewayFromServed(served);
 
   // Which sources disagree, by model and by effort ("网关≠派单" = the gateway record differs from the dispatch).
@@ -301,7 +308,11 @@ export function buildModelCheck({ requestedModel = null, requestedEffort = null,
   const reasons = [];
   if (modelPairs.length > 0) reasons.push(`模型 ${modelPairs.join("、")}`);
   if (effortPairs.length > 0) reasons.push(`推理等级 ${effortPairs.join("、")}`);
-  if (gateway.found && gateway.others.some((o) => sameModel(o.model, gateway.model) === false)) reasons.push("网关本轮不止一个模型");
+  if (gateway.found) {
+    if (gateway.others.some((o) => sameModel(o.model, gateway.model) === false)) reasons.push("网关本轮不止一个模型");
+    const efforts = new Set([gateway.effort, ...gateway.others.map((o) => o.effort)].map(normalizeEffort).filter(Boolean));
+    if (efforts.size > 1) reasons.push("网关本轮不止一种推理等级");
+  }
 
   let verdict;
   if (reasons.length > 0) verdict = "mismatch";

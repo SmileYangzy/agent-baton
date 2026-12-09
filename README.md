@@ -196,7 +196,7 @@ When the reply comes back, the line under the report header compares three sourc
 
 - **派单指定**: the model and effort the dispatch asked for;
 - **自报**: what the first sentence of the reply names (a short opener such as "收到。" before it is fine);
-- **网关记录**: with the Magpie gateway, the model and effort it logged for this turn. Records are matched by the conversation's session id within the turn's time window; when one session carries several client labels, the one that belongs to the target app (`codex`, `claude-desktop`, `claude`) is used.
+- **网关记录**: with the Magpie gateway, the model and effort it logged for this turn. Requests are matched by the conversation's session id within the turn's time window, and only requests carrying the target app's client label (`codex`, `claude-desktop`, `claude`) or no label count.
 
 ```text
 [Codex 任务回报] 本轮结束
@@ -206,11 +206,11 @@ When the reply comes back, the line under the report header compares three sourc
 | The line starts with | Meaning |
 |---|---|
 | `✅ 模型核对：一致` | Everything that could be compared agrees |
-| `⚠️ 模型核对：不一致（…）` | Something differs; the parentheses name the pair, such as `网关≠派单` (the gateway served another model than the one you asked for) or `自报≠网关` |
+| `⚠️ 模型核对：不一致（…）` | Something differs; the parentheses name the pair, such as `网关≠派单` (the gateway served another model than the one you asked for) or `自报≠网关`, or say that the gateway served this turn with more than one model or effort |
 | `❔ 模型核对：未核到网关记录` | No gateway record for this turn: there is no Magpie log on this machine, or the app did not go through the gateway (Antigravity usually doesn't). The dispatch and the self-report are still compared |
-| `ℹ️ 模型核对：无从比对` | Nothing to compare: no model was requested and the reply names none |
+| `ℹ️ 模型核对：无从比对` | The gateway has a record, but there is nothing to hold it against: no recognizable model was requested and the reply names none |
 
-Names are compared word by word: `GPT-6.2 Sol`, `gpt-6.2-sol` and `provider/gpt-6.2-sol` agree, a short name such as `opus` agrees with `claude-opus-5-5`, and `gpt-6-astra` does not agree with `gpt-6.2-astra`. The check never holds up or drops a reply. `agy_task_status`, `codex_task_status`, `claude_task_status` and the transcript readers return the same result as `modelCheck`.
+Names are compared word by word: `GPT-6.2 Sol`, `gpt-6.2-sol` and `provider/gpt-6.2-sol` agree, a short name such as `opus` agrees with `claude-opus-5-5`, and `gpt-6-astra` does not agree with `gpt-6.2-astra`. Models often know their family but not their exact version, so a self-report such as `GPT-6` agrees with `gpt-6.2-sol`; when the two disagree, trust the gateway record. The check never holds up or drops a reply. `agy_task_status`, `codex_task_status`, `claude_task_status` and the transcript readers return the same result as `modelCheck` (the model and effort only, never the reply's wording); `codex_task_status` redoes it if the gateway logged the turn after the report went out.
 
 **Turning it off.** Pass `model_check: false` on a single dispatch, for example when the first line of the reply must be machine-readable. To turn it off everywhere, set `AGENT_BATON_MODEL_CHECK=0` in your user environment and run `install.ps1` again so the broker restarts with it. A per-call `model_check: true` still turns it on for that call.
 
@@ -312,7 +312,7 @@ Only threads opened through the Codex relay tab follow the Fast setting of Codex
 npm test          # same as: node --test tests/bridge.test.mjs
 ```
 
-The test suite (46 tests) runs the broker against fake app clients in temporary state folders.
+The test suite (47 tests) runs the broker against fake app clients in temporary state folders.
 
 ```text
 broker/              Broker process and the controller that implements every action

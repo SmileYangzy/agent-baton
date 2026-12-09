@@ -69,6 +69,7 @@ import {
   defaultSkeletonPath,
   describeServedModels,
   detectHandoffIntent,
+  entriesInWindow,
   exportAgySkeleton,
   exportClaudeSkeleton,
   exportCodexSkeleton,
@@ -98,7 +99,8 @@ const DESKTOP_CAPABILITIES = new Set(["iab", "chrome", "desktop_control", "human
 const RELAY_BIND_TIMEOUT_MS = 10 * 60_000;
 const UNDELIVERABLE_AFTER_MS = 48 * 3600_000;
 const AGY_RETRY_BACKOFF_MS = 2 * 60_000;
-// Gateway `agent` labels of each app's own requests (Claude Desktop tabs log as "claude-desktop", CLI sessions as "claude").
+// Gateway `agent` labels of each app's own requests (Claude Desktop tabs log as "claude-desktop", CLI sessions as
+// "claude"). Antigravity has none: its own traffic does not normally pass the gateway.
 const GATEWAY_AGENT_LABELS = {
   codex: /^codex/i,
   claude: /^claude(?:-|$)/i,
@@ -952,25 +954,27 @@ export function createBridgeController({
   }
 
   // Served model / effort for one gateway session (Codex thread ID or Claude session ID) inside a time window,
-  // read from the Magpie usage log. Returns null when the log is unavailable or unreadable. With agentKind, records
-  // whose `agent` label belongs to that app are preferred when the session carries several labels.
+  // read from the Magpie usage log. Returns null when the log is unavailable or unreadable. With agentKind, only
+  // requests inside the window that carry that app's `agent` label (or no label) count.
   function lookupServedSummary(sessionId, { sinceMs = null, untilMs = null, agentKind = null } = {}) {
     const id = String(sessionId || "").trim();
     if (!id) return null;
     try {
       const scan = lookupServedUsage([{ id, sinceMs }]);
       if (!scan?.available) return null;
-      let entries = scan.entries.get(id) || [];
-      const labelRe = GATEWAY_AGENT_LABELS[agentKind] || null;
-      if (labelRe) {
-        const preferred = entries.filter((e) => typeof e.agent === "string" && labelRe.test(e.agent));
-        if (preferred.length > 0) entries = preferred;
-      }
+      const entries = entriesForApp(entriesInWindow(scan.entries.get(id) || [], { sinceMs, untilMs }), agentKind);
       return summarizeServedEntries(entries, { sinceMs, untilMs });
     } catch (err) {
       log(`Served-model lookup failed for ${id}: ${err?.message || err}`);
       return null;
     }
+  }
+
+  // Requests another client sent under the same session id are not this app's turn.
+  function entriesForApp(entries, agentKind) {
+    const labelRe = GATEWAY_AGENT_LABELS[agentKind] || null;
+    if (!labelRe) return entries;
+    return entries.filter((e) => typeof e.agent !== "string" || !e.agent || labelRe.test(e.agent));
   }
 
   // Model check for one finished turn: the turn's dispatch, the reply's self-reported model and the gateway record.
@@ -1450,6 +1454,7 @@ export function createBridgeController({
       t.updatedAt = nowIso;
       const modelCheck = modelCheckFor(t, { outcome, replyContent, served, requestedEffort: t.reasoningEffort || null });
       if (modelCheck) t.lastModelCheck = modelCheck;
+      else delete t.lastModelCheck;
 
       const replyId = crypto.randomUUID();
       const messageText = formatCodexReply(t, {
@@ -2158,6 +2163,7 @@ export function createBridgeController({
       const replyId = crypto.randomUUID();
       const modelCheck = modelCheckFor(t, { outcome, replyContent, served: agyServed });
       if (modelCheck) t.lastModelCheck = modelCheck;
+      else delete t.lastModelCheck;
       const messageText = formatStopMessage(t, {
         outcome,
         reason: reason || "NO_TOOL_CALL",
@@ -3093,12 +3099,13 @@ export function createBridgeController({
         const attachments = prepareAttachments(payload.attachments, { cwd: payload.cwd || process.cwd() });
         const attBlock = formatAttachmentsBlock(attachments, { target: "agy" });
         const briefText = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
-        // Only a turn whose reply comes back to the sender can be checked.
-        const willReport = typeof payload.autoNotify === "boolean" ? payload.autoNotify : store.getTask(conversationId)?.autoNotify !== false;
-        const modelCheckOn = willReport && resolveModelCheck(payload.modelCheck, env);
-        const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
 
         return await withConversationSendLock(conversationId, async () => {
+          // Only a turn whose reply comes back to the sender can be checked. Read under the send lock, after any
+          // earlier send to this conversation has settled its own auto_notify.
+          const willReport = typeof payload.autoNotify === "boolean" ? payload.autoNotify : store.getTask(conversationId)?.autoNotify !== false;
+          const modelCheckOn = willReport && resolveModelCheck(payload.modelCheck, env);
+          const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
           const isAutoFollowup = Boolean(payload.isAutoFollowup);
           const model = payload.model ? String(payload.model).trim() : null;
           const now = new Date().toISOString();
@@ -4728,6 +4735,7 @@ export function createBridgeController({
 
           const modelCheck = modelCheckFor(t, { outcome, replyContent, served: servedClaude, requestedEffort: t.requestedEffort || null });
           if (modelCheck) t.lastModelCheck = modelCheck;
+          else delete t.lastModelCheck;
           const messageText = formatClaudeReplyForAgy(t, {
             outcome,
             errorText: isFailure ? (errorText || "StopFailure") : "",
@@ -6289,7 +6297,7 @@ export function createBridgeController({
             const createdMs = toMs(task?.createdAt);
             const scan = lookupServedUsage([{ id: servedTid, sinceMs: createdMs }]);
             if (scan?.available) {
-              const entries = scan.entries.get(servedTid) || [];
+              const entries = entriesForApp(scan.entries.get(servedTid) || [], "codex");
               const latestTurn = summarizeServedEntries(entries, {
                 sinceMs: typeof task?.turnStartedAt === "number" ? task.turnStartedAt : createdMs,
                 untilMs: task?.awaitingReply ? null : toMs(task?.updatedAt),
@@ -6316,6 +6324,25 @@ export function createBridgeController({
                   if (!cur.observedEffort) cur.observedEffort = best.effort || null;
                 });
                 task = { ...task, observedModel: task.observedModel || best.served, observedEffort: task.observedEffort || best.effort || null };
+              }
+              // The model check was made when the turn ended; the gateway may have logged the turn's last requests
+              // after that. Redo it against this read so one status never says both "served X" and "no record".
+              const stored = task?.lastModelCheck;
+              if (stored && !task.awaitingReply && stored.turnSeq === (task.turnSeq || 1)) {
+                const redone = buildModelCheck({
+                  requestedModel: stored.requested?.model || null,
+                  requestedEffort: stored.requested?.effort || null,
+                  selfReport: stored.selfReport || null,
+                  served: latestTurn,
+                });
+                if (redone.line !== stored.line) {
+                  const fresh = { ...redone, turnSeq: stored.turnSeq, checkedAt: new Date().toISOString() };
+                  await store.mutate((draft) => {
+                    const cur = Object.values(draft.codexTasks || {}).find((x) => x?.taskId === task.taskId);
+                    if (cur?.lastModelCheck?.turnSeq === stored.turnSeq) cur.lastModelCheck = fresh;
+                  });
+                  task = { ...task, lastModelCheck: fresh };
+                }
               }
             } else {
               servedModel = { source: scan?.usagePath || null, available: false };
