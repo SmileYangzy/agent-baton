@@ -88,6 +88,7 @@ import {
 import {
   appendModelCheckInstruction,
   buildModelCheck,
+  publicModelCheck,
   resolveModelCheck,
 } from "../shared/model-check.mjs";
 
@@ -970,11 +971,17 @@ export function createBridgeController({
     }
   }
 
-  // Requests another client sent under the same session id are not this app's turn.
+  // Requests another client sent under the same session id are not this app's turn. An app without a label of its own
+  // (Antigravity) leaves out what the other apps sent.
   function entriesForApp(entries, agentKind) {
-    const labelRe = GATEWAY_AGENT_LABELS[agentKind] || null;
-    if (!labelRe) return entries;
-    return entries.filter((e) => typeof e.agent !== "string" || !e.agent || labelRe.test(e.agent));
+    if (!agentKind) return entries;
+    const own = GATEWAY_AGENT_LABELS[agentKind] || null;
+    return entries.filter((e) => {
+      const label = typeof e.agent === "string" ? e.agent : "";
+      if (!label) return true;
+      if (own) return own.test(label);
+      return !Object.values(GATEWAY_AGENT_LABELS).some((re) => re.test(label));
+    });
   }
 
   // Model check for one finished turn: the turn's dispatch, the reply's self-reported model and the gateway record.
@@ -987,6 +994,11 @@ export function createBridgeController({
       log(`Model check failed: ${err?.message || err}`);
       return null;
     }
+  }
+
+  // A task as the status tools show it: its stored model check reduced to the comparison.
+  function withPublicModelCheck(t) {
+    return t && t.lastModelCheck ? { ...t, lastModelCheck: publicModelCheck(t.lastModelCheck) } : t;
   }
 
   function compactServed(summary, extra = {}) {
@@ -2031,6 +2043,7 @@ export function createBridgeController({
       ? lookupServedSummary(conversationId, {
           sinceMs: typeof decisionTask.turnStartedAt === "number" ? decisionTask.turnStartedAt : toMs(decisionTask.createdAt),
           untilMs: Date.now(),
+          agentKind: "agy",
         })
       : undefined;
 
@@ -3142,6 +3155,7 @@ export function createBridgeController({
               if (resolvedTp) cur.transcriptPath = resolvedTp;
               if (model) cur.requestedModel = model;
               cur.modelCheck = modelCheckOn;
+              delete cur.lastModelCheck;
               if (typeof payload.autoNotify === "boolean") cur.autoNotify = payload.autoNotify;
               if (payload.codexThreadId && (payload.originKind === "codex" || !payload.claudeSessionId)) {
                 cur.originCodex = {
@@ -3256,6 +3270,7 @@ export function createBridgeController({
                 cur.lastError = prev.lastError;
                 cur.requestedModel = prev.requestedModel;
                 cur.modelCheck = prev.modelCheck;
+                if (prev.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
                 cur.autoNotify = prev.autoNotify;
                 cur.originClaude = prev.originClaude;
                 cur.replyTarget = prev.replyTarget;
@@ -3336,7 +3351,7 @@ export function createBridgeController({
           lastError: task.lastError,
           requestedModel: task.requestedModel,
           observedModel: info?.latestReply?.model || info?.lastModel || task.observedModel,
-          modelCheck: task.lastModelCheck || null,
+          modelCheck: publicModelCheck(task.lastModelCheck),
           originClaude: task.originClaude,
           autoFollowupCount: task.autoFollowupCount,
           maxAutoFollowups: task.maxAutoFollowups,
@@ -3522,7 +3537,7 @@ export function createBridgeController({
           conversationId,
           title: task?.title || null,
           transcriptPath: tp,
-          ...(task?.lastModelCheck ? { modelCheck: task.lastModelCheck } : {}),
+          ...(task?.lastModelCheck ? { modelCheck: publicModelCheck(task.lastModelCheck) } : {}),
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,
           ...paging,
@@ -3592,7 +3607,7 @@ export function createBridgeController({
           title: live?.name || task?.title || null,
           cwd: live?.cwd || task?.cwd || null,
           transcriptPath: tp,
-          ...(task?.lastModelCheck ? { modelCheck: task.lastModelCheck } : {}),
+          ...(task?.lastModelCheck ? { modelCheck: publicModelCheck(task.lastModelCheck) } : {}),
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,
         };
@@ -4045,6 +4060,7 @@ export function createBridgeController({
               cur.autoNotify = waitForReply;
               cur.awaitingReply = waitForReply;
               cur.modelCheck = modelCheckOn;
+              delete cur.lastModelCheck;
               cur.lastError = null;
               cur.lastDeliveryError = null;
               if (live.name) cur.title = live.name;
@@ -4097,6 +4113,7 @@ export function createBridgeController({
                 cur.status = prev.status;
                 cur.awaitingReply = prev.awaitingReply;
                 cur.modelCheck = prev.modelCheck;
+                if (prev.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
                 cur.autoFollowupCount = prev.autoFollowupCount;
                 cur.updatedAt = new Date().toISOString();
               } else {
@@ -4486,6 +4503,7 @@ export function createBridgeController({
             existing.autoNotify = relayAutoNotify;
             existing.awaitingReply = relayAutoNotify;
             existing.modelCheck = relay.modelCheck === true;
+            delete existing.lastModelCheck;
             existing.status = "running";
             existing.turnSeq = (Number.isInteger(existing.turnSeq) ? existing.turnSeq : 0) + 1;
             existing.turnStartedAt = Date.now();
@@ -4571,7 +4589,7 @@ export function createBridgeController({
         return {
           found: true,
           relay,
-          task: finalTask,
+          task: withPublicModelCheck(finalTask),
           liveSession: live ? { pid: live.pid, name: live.name, status: live.status, cwd: live.cwd, entrypoint: live.entrypoint } : null,
         };
       }
@@ -6063,6 +6081,7 @@ export function createBridgeController({
               if (model) cur.requestedModel = model;
               if (reasoningEffort) cur.reasoningEffort = reasoningEffort;
               cur.modelCheck = modelCheckOn;
+              delete cur.lastModelCheck;
               cur.updatedAt = nowIso;
               return { existed: true, previous, turnSeq: cur.turnSeq, taskId: cur.taskId };
             }
@@ -6335,7 +6354,9 @@ export function createBridgeController({
                   selfReport: stored.selfReport || null,
                   served: latestTurn,
                 });
-                if (redone.line !== stored.line) {
+                const sameResult = (a, b) => JSON.stringify({ ...publicModelCheck(a), checkedAt: null })
+                  === JSON.stringify({ ...publicModelCheck(b), checkedAt: null });
+                if (!sameResult({ ...redone, turnSeq: stored.turnSeq }, stored)) {
                   const fresh = { ...redone, turnSeq: stored.turnSeq, checkedAt: new Date().toISOString() };
                   await store.mutate((draft) => {
                     const cur = Object.values(draft.codexTasks || {}).find((x) => x?.taskId === task.taskId);
@@ -6354,7 +6375,7 @@ export function createBridgeController({
         return {
           found: true,
           codexRelayOnline: isCodexRelayOnline(),
-          task,
+          task: withPublicModelCheck(task),
           servedModel,
           rolloutMeta: meta,
         };
@@ -6378,7 +6399,7 @@ export function createBridgeController({
           cwd: meta?.cwd || task?.cwd || null,
           source: meta?.source || task?.mode || null,
           model: meta?.model || task?.observedModel || task?.requestedModel || null,
-          ...(task?.lastModelCheck ? { modelCheck: task.lastModelCheck } : {}),
+          ...(task?.lastModelCheck ? { modelCheck: publicModelCheck(task.lastModelCheck) } : {}),
           rolloutPath: rp,
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,

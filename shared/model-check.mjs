@@ -127,6 +127,7 @@ export function splitModelEffort(name) {
 }
 
 const WORD_RE = /[A-Za-z0-9][A-Za-z0-9._\-/]*(?:\[[^\]\s]{1,16}\])?/g;
+const MODEL_TEXT_MAX = 64;
 
 function wordsOf(text) {
   const out = [];
@@ -137,12 +138,24 @@ function wordsOf(text) {
   return out;
 }
 
+// The model name inside a word, starting at its model word: no route or path before it ("provider/", "C:/…/"),
+// no vendor prefix ("…anthropic.") and no context tag ("[1m]"). Only this part of a reply is kept.
+function modelPart(word) {
+  let s = String(word).replace(/\[[^\]]*\]$/, "");
+  const slash = s.lastIndexOf("/");
+  if (slash >= 0) s = s.slice(slash + 1);
+  for (const m of s.matchAll(/[A-Za-z0-9]+/g)) {
+    if (isFamilyToken(m[0].toLowerCase())) return s.slice(m.index);
+  }
+  return s;
+}
+
 function findModelMentions(sentence) {
   const words = wordsOf(sentence);
   const mentions = [];
   for (let i = 0; i < words.length; i += 1) {
     if (!modelTokens(words[i].text).comparable) continue;
-    let text = words[i].text;
+    let text = modelPart(words[i].text);
     let end = words[i].end;
     let j = i + 1;
     while (j < words.length && j <= i + 3) {
@@ -153,17 +166,22 @@ function findModelMentions(sentence) {
       end = words[j].end;
       j += 1;
     }
-    mentions.push({ text, start: words[i].start, end, hasDigit: /\d/.test(text) });
+    mentions.push({ text: text.slice(0, MODEL_TEXT_MAX), start: words[i].start, end, hasDigit: /\d/.test(text) });
     i = j - 1;
   }
   return mentions;
 }
 
-// The model being reported, not one being quoted: the first mention after "实际 / actual" if there is one, else the
-// first mention with a version number ("Codex, based on GPT-6.2 Sol" reports GPT-6.2 Sol), else the first mention.
+// Where the speaker starts talking about itself: "实际 / actually", "我运行 / 我是", "I'm / I am / running". Not a "我"
+// that the request names ("要求我使用 X", "让我用 X"): that is the dispatch being repeated.
+const SELF_CUE_RE = /实际|actual|(?<!要求|让|叫|请|希望|要)我(?:实际|当前|现在|正在|目前)?(?:运行|使用|跑|用|是|基于)|本模型|\bI\s+am\b|\bI'm\b|\bI\s+run|\brunning\b/i;
+
+// The model being reported, not one being quoted: the first mention after where the speaker starts talking about
+// itself, else the first mention with a version number ("Codex, based on GPT-6.2 Sol" reports GPT-6.2 Sol), else the
+// first mention.
 function pickMention(sentence, mentions) {
   if (mentions.length === 0) return null;
-  const marker = /实际|actual/i.exec(sentence);
+  const marker = SELF_CUE_RE.exec(sentence);
   if (marker) {
     const after = mentions.filter((m) => m.start >= marker.index);
     const pick = after.find((m) => m.hasDigit) || after[0];
@@ -195,9 +213,9 @@ function findEffort(text, skip = null) {
 }
 
 const SELF_REPORT_MAX_CHARS = 300;
-// A sentence that only repeats what the dispatch asked for ("派单要求 GPT-6.2 Sol。") is not a self-report.
-const QUOTES_REQUEST_RE = /派单|要求|指定|任务书|requested|asked\s+for|dispatch/i;
-const SPEAKS_FOR_ITSELF_RE = /我|本模型|实际|\bI\s+am\b|\bI'm\b|\bI\s+run|\brunning\b|\bactually\b/i;
+// A sentence that only repeats what the dispatch asked for ("派单要求 GPT-6.2 Sol。", "用户要求我使用 GPT-6.2 Sol。") is
+// not a self-report.
+const QUOTES_REQUEST_RE = /派单|要求|指定|任务书|requested|asked|dispatch/i;
 
 // The self-reported model and effort: the first sentence that names a model, within the first two non-empty lines
 // of the reply (a short "收到。" before it is fine). null when the reply names no model there.
@@ -216,7 +234,7 @@ export function parseSelfReport(text) {
     }
     if (start < line.length) sentences.push({ text: line.slice(start), offset: start });
     for (const s of sentences) {
-      if (QUOTES_REQUEST_RE.test(s.text) && !SPEAKS_FOR_ITSELF_RE.test(s.text)) continue;
+      if (QUOTES_REQUEST_RE.test(s.text) && !SELF_CUE_RE.test(s.text)) continue;
       const mentions = findModelMentions(s.text);
       const pick = pickMention(s.text, mentions);
       if (!pick) continue;
@@ -345,5 +363,33 @@ export function buildModelCheck({ requestedModel = null, requestedEffort = null,
     gateway: gateway.found
       ? { state: gateway.state, model: gateway.model, effort: gateway.effort, others: gateway.others, requests: gateway.requests }
       : { state: gateway.state },
+  };
+}
+
+// What callers are shown of a stored result: the comparison only. Picking the fields also keeps out anything a
+// stored result may carry beyond them, such as reply wording kept by an earlier build.
+export function publicModelCheck(check) {
+  if (!check || typeof check !== "object") return null;
+  const pair = (o) => (o && typeof o === "object" ? { model: o.model ?? null, effort: o.effort ?? null } : null);
+  const g = check.gateway && typeof check.gateway === "object" ? check.gateway : null;
+  return {
+    verdict: check.verdict ?? null,
+    reasons: Array.isArray(check.reasons) ? check.reasons.map(String) : [],
+    line: typeof check.line === "string" ? check.line : null,
+    requested: pair(check.requested),
+    selfReport: pair(check.selfReport),
+    gateway: g
+      ? {
+          state: g.state ?? null,
+          model: g.model ?? null,
+          effort: g.effort ?? null,
+          others: Array.isArray(g.others)
+            ? g.others.filter((o) => o && typeof o === "object").map((o) => ({ ...pair(o), count: Number.isFinite(o.count) ? o.count : null }))
+            : [],
+          requests: Number.isFinite(g.requests) ? g.requests : null,
+        }
+      : null,
+    turnSeq: Number.isInteger(check.turnSeq) ? check.turnSeq : null,
+    checkedAt: typeof check.checkedAt === "string" ? check.checkedAt : null,
   };
 }

@@ -4395,12 +4395,17 @@ test("model check: the dispatch sentence, its off switch, and reading the reply'
     ["我是 Codex，基于 GPT-6.2 Sol，推理等级 高。", "GPT-6.2 Sol", "high"],
     ["派单要求 gpt-6.2-astra，但我实际运行的是 gpt-6-astra，推理等级 xhigh。", "gpt-6-astra", "xhigh"],
     ["Gemini 4 Neon（gemini-4-neon-xhigh）。", "Gemini 4 Neon", "xhigh"],
+    ["The dispatch asked for gpt-6.2-sol; I am running gpt-6.2-astra at high.", "gpt-6.2-astra", "high"],
+    ["按要求，我运行的是 gpt-6.2-sol，推理等级 xhigh。", "gpt-6.2-sol", "xhigh"],
+    // Only the model name is kept from a reply, never a path or prefix written around it.
+    ["我实际运行的是 D:/work/tools/gpt-6.2-sol，推理等级 xhigh。", "gpt-6.2-sol", "xhigh"],
   ]) {
     const got = parseSelfReport(reply);
     assert.deepEqual([got?.model, got?.effort], [model, effort], reply);
   }
   assert.equal(parseSelfReport("好的，开始工作。"), null);
   assert.equal(parseSelfReport("我无法核验自己的模型。派单要求 GPT-6.2 Sol。"), null, "a quoted request is not a self-report");
+  assert.equal(parseSelfReport("用户要求我使用 GPT-6.2 Sol。"), null, "a request naming 我 is still a quoted request");
   assert.equal(parseSelfReport(`${"背景说明。".repeat(70)}我运行的是 gpt-6.2-sol。`), null, "only the head of the reply counts");
 
   // One turn the gateway served at two efforts is not "consistent", even when the main record matches.
@@ -4506,9 +4511,11 @@ test("model check against real gateway records: consistent, inconsistent and no 
     assert.equal(listedRow.modelCheck, "mismatch");
 
     // 3. No gateway record: Antigravity's own traffic does not pass the gateway. The reply still arrives in full.
+    //    A request another app logged under the same id in this window is not Antigravity's.
     const agy = await ctrl.handleAction("new_task", { prompt: "复核 docs/design.md。", cwd: dir, claudeSessionId: claudeOrigin });
     assert.equal(agy.modelCheck, true);
     assert.equal(agyBriefs[0], `复核 docs/design.md。\n\n${MODEL_CHECK_INSTRUCTION}`);
+    fs.appendFileSync(usagePath, JSON.stringify({ t: new Date().toISOString(), agent: "codex", session: agyCid, native_session: agyCid, served: "gpt-6.2-sol", effort: "xhigh", status: 200 }) + "\n", "utf8");
     fs.writeFileSync(transcriptPath, JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", model: "gemini-4-neon-xhigh", content: "我实际运行的模型是 Gemini 4 Neon，推理等级 xhigh。\n设计文档没有问题。" }) + "\n", "utf8");
     await ctrl.handleAction("stop_event", { conversationId: agyCid, transcriptPath, modelName: "gemini-4-neon-xhigh", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
     const agyReport = deliveries.at(-1).text;
@@ -4521,6 +4528,18 @@ test("model check against real gateway records: consistent, inconsistent and no 
     const userTurnsOnly = await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] });
     assert.deepEqual(userTurnsOnly.modelCheck.selfReport, { model: "Gemini 4 Neon", effort: "xhigh" });
     assert.ok(!JSON.stringify(userTurnsOnly).includes("我实际运行的模型是") && !JSON.stringify(userTurnsOnly).includes("设计文档没有问题"));
+    // A result stored by an earlier build with reply wording in it is shown without that wording.
+    await ctrl.store.mutate((draft) => {
+      draft.tasks[agyCid].lastModelCheck.selfReport.sentence = "旧版保存的回复原句";
+      draft.tasks[agyCid].lastModelCheck.note = "旧版字段";
+    });
+    for (const res of [
+      await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] }),
+      await ctrl.handleAction("task_status", { conversationId: agyCid }),
+    ]) assert.ok(res.modelCheck && !JSON.stringify(res).includes("旧版"), JSON.stringify(res.modelCheck));
+    // A newer turn nobody waits for leaves no earlier result behind.
+    await ctrl.handleAction("send_message", { conversationId: agyCid, prompt: "顺便记一下。", claudeSessionId: claudeOrigin, autoNotify: false });
+    assert.equal((await ctrl.handleAction("task_status", { conversationId: agyCid })).modelCheck, null);
 
     // 4. A Claude worker asked for Opus, but its tab's requests went to gpt-6.2-sol (gateway label claude-desktop).
     await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "补单元测试。", cwd: dir, model: "claude-opus-5-5", effort: "max", mode: "background" });
@@ -4751,6 +4770,9 @@ test("model check: only this turn's requests from this app count, results stay c
     assert.equal(refreshed.servedModel.latestTurn.primary.served, "gpt-6.2-sol");
     assert.equal(refreshed.task.lastModelCheck.verdict, "match");
     assert.equal(ctrl.store.getCodexTask(threadY).lastModelCheck.verdict, "match");
+    // One more request of the same model and effort changes no wording, but the stored counts follow the log.
+    append([{ t: at(4), agent: "codex", session: threadY, served: "gpt-6.2-sol", effort: "xhigh" }]);
+    assert.equal((await ctrl.handleAction("codex_task_status", { codexThreadId: threadY })).task.lastModelCheck.gateway.requests, 2);
 
     // A later turn sent without the check leaves no earlier result behind.
     await ctrl.handleAction("codex_send_message", { originKind: "claude", claudeSessionId: claudeOrigin, codexThreadId: threadX, prompt: "再看一眼。", mode: "exec", modelCheck: false });
