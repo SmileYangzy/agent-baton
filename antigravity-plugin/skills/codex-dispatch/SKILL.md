@@ -17,6 +17,7 @@ description: Dispatch tasks from Antigravity Desktop to Codex Desktop (built-in 
 - `codex_send_message({ conversation_id, codex_thread_id, prompt })`
 - `codex_task_status({ codex_thread_id })`
 - `codex_read_thread({ codex_thread_id, tail_turns: 6 })`
+- 模型核对：派单时任务书末尾会自动请 Codex 在回复第一句写出实际运行的模型名和推理等级；回报第二行把自报、派单指定和网关记录放在一起比（`✅ 一致` / `⚠️ 不一致（…）` / `❔ 未核到网关记录` / `ℹ️ 无从比对`）。看到 ⚠️ 先告诉用户实际是哪个模型在答，再决定用不用这份结果。只有回复第一行必须是机器可读格式时才传 `model_check: false`。
 
 ## 3. 读取 Claude 项目长期记忆
 

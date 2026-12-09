@@ -6,6 +6,12 @@ import {
 } from "../shared/protocol.mjs";
 import { startMcpStdioServer } from "../shared/mcp-stdio.mjs";
 
+const MODEL_CHECK_PARAM = {
+  type: "boolean",
+  description: "Model check (default true; AGENT_BATON_MODEL_CHECK=0 turns it off everywhere): the brief asks the receiver to state its running model and reasoning effort in the reply's first sentence, and the report's second line compares that with this dispatch and the gateway log. Pass false when the reply's first line must stay machine-readable.",
+};
+const modelCheckArg = (args) => (typeof args.model_check === "boolean" ? { modelCheck: args.model_check } : {});
+
 export function resolveCodexOrigin(args, ctx) {
   const explicitTid = typeof args?.codex_thread_id === "string" ? args.codex_thread_id.trim() : "";
   const metaTid = typeof ctx?.meta?.threadId === "string" ? ctx.meta.threadId.trim() : "";
@@ -49,6 +55,7 @@ const toolDefs = [
         model: { type: "string", description: `Model alias in Antigravity (default: ${DEFAULT_MODEL}).` },
         attachments: { type: "array", items: { type: "string" }, description: "Optional local absolute paths to images/PDFs/files." },
         handoff: { type: "boolean", description: "Mark as a main-controller handoff: the bridge appends this Codex thread's raw log path, an exported full-conversation skeleton and the handoff checklist. Auto-detected from 主控/交棒/handoff wording; pass false to suppress." },
+        model_check: MODEL_CHECK_PARAM,
         codex_thread_id: { type: "string", description: "Optional override for originating Codex thread ID (auto-detected from _meta.threadId)." },
       },
       required: ["prompt"],
@@ -70,6 +77,7 @@ const toolDefs = [
         model: args.model || DEFAULT_MODEL,
         attachments: args.attachments,
         ...(typeof args.handoff === "boolean" ? { handoff: args.handoff } : {}),
+        ...modelCheckArg(args),
       }, { timeoutMs: 60_000 });
     },
   },
@@ -84,6 +92,7 @@ const toolDefs = [
         model: { type: "string", description: "Optional model override for this turn." },
         attachments: { type: "array", items: { type: "string" }, description: "Optional local file paths." },
         cwd: { type: "string", description: "Optional working directory for resolving relative attachment paths." },
+        model_check: MODEL_CHECK_PARAM,
         codex_thread_id: { type: "string", description: "Optional override for originating Codex thread ID." },
       },
       required: ["conversation_id", "prompt"],
@@ -100,6 +109,7 @@ const toolDefs = [
         model: args.model,
         attachments: args.attachments,
         cwd: args.cwd || process.cwd(),
+        ...modelCheckArg(args),
       }, { timeoutMs: 60_000 });
     },
   },
@@ -262,6 +272,7 @@ const toolDefs = [
         handoff: { type: "boolean", description: "Mark the new Claude session as the next main controller: the bridge appends this Codex thread's raw log path, an exported full-conversation skeleton and the handoff checklist. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress." },
         allow_trusted_ancestor_cwd: { type: "boolean" },
         attachments: { type: "array", items: { type: "string" } },
+        model_check: MODEL_CHECK_PARAM,
         codex_thread_id: { type: "string" },
       },
       required: ["prompt"],
@@ -285,6 +296,7 @@ const toolDefs = [
         ...(typeof args.handoff === "boolean" ? { handoff: args.handoff } : {}),
         allowTrustedAncestorCwd: Boolean(args.allow_trusted_ancestor_cwd),
         attachments: args.attachments,
+        ...modelCheckArg(args),
       }, { timeoutMs: 60_000 });
     },
   },
@@ -339,6 +351,7 @@ const toolDefs = [
         prompt: { type: "string" },
         wait_for_reply: { type: "boolean" },
         attachments: { type: "array", items: { type: "string" } },
+        model_check: MODEL_CHECK_PARAM,
         codex_thread_id: { type: "string" },
       },
       required: ["claude_session_id", "prompt"],
@@ -354,6 +367,7 @@ const toolDefs = [
         prompt: args.prompt,
         waitForReply: args.wait_for_reply !== false,
         attachments: args.attachments,
+        ...modelCheckArg(args),
       });
     },
   },

@@ -62,7 +62,7 @@ Agent Baton 把这些都变成一次工具调用：当前对话里的助手负�
 | **背靠背评审团** | 把同一个问题并行发给两到三个模型家族。成员之间互相看不到草稿，全部完成后合并成一份报告。 |
 | **主控交接** | 一次调用把主控角色交给另一端。新主控会拿到交接文件、最近几轮对话、上一任的原始日志和整段对话的骨架，进行中的任务也会转给它。 |
 | **内置浏览器与 Computer Use** | 需要 Codex Desktop 内置浏览器、Chrome 或 Computer Use 的任务只派给 Codex Desktop，不会悄悄降级成 CLI。 |
-| **核实实际服务的模型** | 配合 [Magpie](#配置) 网关时，每份报告都写明这一轮实际是哪个模型、哪个推理等级在回答。 |
+| **核实实际服务的模型** | 每份任务书都会请对方写明自己实际运行的模型和推理等级；每份回报都把这句自报和派单要求对照，配合 [Magpie](#配置) 网关时再和这一轮实际服务的模型对照。见[模型核对](#模型核对)。 |
 | **共享项目记忆** | 任意一端都能读取项目的 `HANDOFF*.md` 和 Claude 的 `MEMORY.md`。 |
 | **通知** | 长任务完成、对方提问或出错时，发送 Windows 通知和飞书消息。可选。 |
 | **统一清理** | 在一个列表里查看并归档三端已结束的对话。 |
@@ -172,6 +172,7 @@ pwsh -File .\install.ps1
 
 ```text
 [Codex 任务回报] 本轮结束
+✅ 模型核对：一致 — 派单指定 gpt-… / high，自报 gpt-… / high，网关记录 gpt-… / high
 - 标题: 修复 parser 测试失败
 - 请求模型: gpt-… (high)
 - 实际服务: gpt-… / high（本轮 12 次请求全部如此）
@@ -180,6 +181,38 @@ pwsh -File .\install.ps1
 ```
 
 全部工具见 [docs/tools.md](docs/tools.md)。
+
+### 模型核对
+
+子代理实际跑的不是指定的模型，这种情况很容易漏看：网关可能把请求转到别处，模型短名可能映射错，定时任务也可能开在默认模型上。所以经 `agy_new_task`、`agy_send_message`、`codex_new_task`、`codex_send_message`、`claude_new_task`、`claude_send_message` 派出的任务书，末尾都会自动加一句：
+
+```text
+回复第一句请如实写出你实际运行的模型名和推理等级。
+```
+
+任务书里已经有同样的要求时不再重复加。主控交接、评审团成员和不等回复的消息（`wait_for_reply: false`、`auto_notify: false`）不加这句。
+
+对方回复后，回报标题下面一行把三处信息放在一起比：
+
+- **派单指定**：派单时要求的模型和推理等级；
+- **自报**：回复第一句写出的模型和推理等级（前面有「收到。」这类短句也能识别）；
+- **网关记录**：配合 Magpie 网关时，网关为这一轮记下的模型和推理等级。按会话号和这一轮的时间窗找请求；同一会话的请求带了不同的客户端标签时，只用属于目标端的那些（`codex`、`claude-desktop`、`claude`）。
+
+```text
+[Codex 任务回报] 本轮结束
+⚠️ 模型核对：不一致（模型 网关≠派单、自报≠网关） — 派单指定 gpt-6.2-astra / xhigh，自报 gpt-6.2-astra / xhigh，网关记录 gpt-6-astra / xhigh
+```
+
+| 这一行开头 | 含义 |
+|---|---|
+| `✅ 模型核对：一致` | 能比的几项都一致 |
+| `⚠️ 模型核对：不一致（…）` | 有不一致的地方，括号里写明是哪两项，比如 `网关≠派单`（网关实际服务的模型不是你指定的）或 `自报≠网关` |
+| `❔ 模型核对：未核到网关记录` | 这一轮没有网关记录：本机没有 Magpie 网关日志，或者这一端没走网关（Antigravity 通常不走）。派单指定和自报照样比 |
+| `ℹ️ 模型核对：无从比对` | 没有可比的：派单没指定模型，回复里也没写 |
+
+模型名按词比对：`GPT-6.2 Sol`、`gpt-6.2-sol` 和 `provider/gpt-6.2-sol` 视为一致，短名 `opus` 与 `claude-opus-5-5` 一致，`gpt-6-astra` 与 `gpt-6.2-astra` 不一致。核对不会卡住或丢掉回报。`agy_task_status`、`codex_task_status`、`claude_task_status` 和几个读记录的工具也在 `modelCheck` 字段里返回同样的结果。
+
+**关闭方法**：单次派单传 `model_check: false`，比如要求回复第一行必须是机器可读格式时。要全部关闭，在用户环境变量里设 `AGENT_BATON_MODEL_CHECK=0`，再运行一次 `install.ps1`，让 Broker 带着这个设置重启。单次传 `model_check: true` 仍会为这一次打开。
 
 ### 标签页休眠或关闭时的回报
 
@@ -216,7 +249,8 @@ Claude Desktop 和 Codex Desktop 都不允许外部程序直接开出侧边栏�
 | `AGENT_BATON_STATE_DIR` | 台账、日志和队列所在目录（默认 `~/.agent-baton`） |
 | `AGENT_BATON_CLAUDE_EXE`、`AGENT_BATON_CODEX_EXE` | 指定使用的 `claude` 或 `codex` 可执行文件 |
 | `CODEX_HOME` | Codex 主目录（默认 `~/.codex`） |
-| `AGENT_BATON_MAGPIE_USAGE_PATH` | Magpie 模型网关的用量日志，用于「实际服务」一行（默认 `~/.config/magpie/usage.jsonl`）；文件不存在时不显示这一行 |
+| `AGENT_BATON_MAGPIE_USAGE_PATH` | Magpie 模型网关的用量日志，用于「实际服务」一行和[模型核对](#模型核对)（默认 `~/.config/magpie/usage.jsonl`）；文件不存在时不显示「实际服务」，模型核对写明未核到网关记录 |
+| `AGENT_BATON_MODEL_CHECK=0` | 关闭[模型核对](#模型核对)：任务书不再请对方报模型，回报里也没有核对行（单次传的 `model_check` 优先） |
 | `AGENT_BATON_LARK_CLI` | 飞书通知使用的 `lark-cli` 路径 |
 | `AGENT_BATON_NO_AUTOSTART=1` | 禁止插件自动拉起 Broker |
 
@@ -278,7 +312,7 @@ Codex Desktop 正在使用该插件。安装脚本会就地更新已加载的副
 npm test          # 等同于 node --test tests/bridge.test.mjs
 ```
 
-测试套件共 42 项，用模拟的应用客户端和临时状态目录驱动 Broker。
+测试套件共 46 项，用模拟的应用客户端和临时状态目录驱动 Broker。
 
 ```text
 broker/              Broker 进程，以及实现全部操作的 controller

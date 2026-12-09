@@ -1,6 +1,12 @@
 import { BRIDGE_VERSION, callBridge } from "../shared/protocol.mjs";
 import { startMcpStdioServer } from "../shared/mcp-stdio.mjs";
 
+const MODEL_CHECK_PARAM = {
+  type: "boolean",
+  description: "Model check (default true; AGENT_BATON_MODEL_CHECK=0 turns it off everywhere): the brief asks the receiver to state its running model and reasoning effort in the reply's first sentence, and the report's second line compares that with this dispatch and the gateway log. Pass false when the reply's first line must stay machine-readable.",
+};
+const modelCheckArg = (args) => (typeof args.model_check === "boolean" ? { modelCheck: args.model_check } : {});
+
 startMcpStdioServer({
   name: "agent-baton-antigravity",
   version: BRIDGE_VERSION,
@@ -91,6 +97,7 @@ startMcpStdioServer({
             items: { type: "string" },
             description: "Optional local file paths (PNG/JPG/PDF/logs/etc.) verified on disk and attached for Claude's Read tool.",
           },
+          model_check: MODEL_CHECK_PARAM,
         },
         required: ["conversation_id", "claude_session_id", "prompt"],
       },
@@ -156,6 +163,7 @@ startMcpStdioServer({
             items: { type: "string" },
             description: "Optional local file paths (PNG/JPG/PDF/logs/etc.) verified on disk and attached for Claude's Read tool.",
           },
+          model_check: MODEL_CHECK_PARAM,
         },
         required: ["conversation_id", "prompt"],
       },
@@ -419,6 +427,7 @@ startMcpStdioServer({
           mode: { type: "string", enum: ["auto", "desktop_relay", "exec"] },
           attachments: { type: "array", items: { type: "string" } },
           timeout_sec: { type: "integer" },
+          model_check: MODEL_CHECK_PARAM,
         },
         required: ["conversation_id", "prompt"],
       },
@@ -439,6 +448,7 @@ startMcpStdioServer({
           attachments: { type: "array", items: { type: "string" } },
           cwd: { type: "string" },
           wait_for_reply: { type: "boolean" },
+          model_check: MODEL_CHECK_PARAM,
         },
         required: ["conversation_id", "codex_thread_id", "prompt"],
       },
@@ -505,6 +515,7 @@ startMcpStdioServer({
         waitForReply: args.wait_for_reply !== false,
         isAutoFollowup: Boolean(args.is_auto_followup),
         attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
+        ...modelCheckArg(args),
       }, { timeoutMs: 30_000 });
     },
     async claude_new_task(args) {
@@ -522,6 +533,7 @@ startMcpStdioServer({
         ...(typeof args.handoff === "boolean" ? { handoff: args.handoff } : {}),
         allowTrustedAncestorCwd: Boolean(args.allow_trusted_ancestor_cwd),
         attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
+        ...modelCheckArg(args),
       }, { timeoutMs: 60_000 });
     },
     async handoff_to_claude(args) {
@@ -649,6 +661,7 @@ startMcpStdioServer({
         mode: args.mode || "auto",
         attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
         timeoutSec: args.timeout_sec,
+        ...modelCheckArg(args),
       }, { timeoutMs: 45_000 });
     },
     async codex_send_message(args) {
@@ -664,6 +677,7 @@ startMcpStdioServer({
         attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
         cwd: args.cwd || process.cwd(),
         waitForReply: args.wait_for_reply !== false,
+        ...modelCheckArg(args),
       }, { timeoutMs: 45_000 });
     },
     async codex_task_status(args) {

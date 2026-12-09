@@ -62,7 +62,7 @@ Agent Baton turns each of these into a tool call. The assistant you are talking 
 | **Blind review councils** | Send one question to two or three model families in parallel. Members never see each other's drafts; you get a single report when all are done. |
 | **Main-controller handoff** | Hand the lead role to another app in one call. The new lead gets your handoff file, the recent turns, the previous lead's raw log and a skeleton of the whole conversation, and tasks in progress are re-homed to it. |
 | **Built-in browser and Computer Use** | Tasks that need Codex Desktop's built-in browser, Chrome or Computer Use go to Codex Desktop and are never silently downgraded to the CLI. |
-| **Which model really answered** | With the [Magpie](#configuration) gateway, every report states the model and reasoning effort that actually served the turn. |
+| **Which model really answered** | Every brief asks the receiving agent to name the model and reasoning effort it is running, and every report checks that answer against what you asked for and, with the [Magpie](#configuration) gateway, against the model that actually served the turn. See [Model check](#model-check). |
 | **Shared project memory** | Any app can read a project's `HANDOFF*.md` files and Claude's `MEMORY.md`. |
 | **Notifications** | Windows toasts and Feishu/Lark messages for long jobs, questions and errors. Optional. |
 | **One cleanup view** | List and archive finished conversations across all three apps at once. |
@@ -172,6 +172,7 @@ The answer arrives as a new message in the conversation that asked:
 
 ```text
 [Codex 任务回报] 本轮结束
+✅ 模型核对：一致 — 派单指定 gpt-… / high，自报 gpt-… / high，网关记录 gpt-… / high
 - 标题: Fix the failing parser test
 - 请求模型: gpt-… (high)
 - 实际服务: gpt-… / high (all 12 requests this turn)
@@ -180,6 +181,38 @@ The test failed because …
 ```
 
 Report headers are currently in Chinese; see [Limitations](#limitations). Every tool is listed in [docs/tools.md](docs/tools.md).
+
+### Model check
+
+A worker that runs a different model than the one you asked for is easy to miss: a gateway may route the request elsewhere, a short model name may map to the wrong model, or a scheduled run may start on a default. So each brief sent with `agy_new_task`, `agy_send_message`, `codex_new_task`, `codex_send_message`, `claude_new_task` or `claude_send_message` ends with one sentence asking the receiver to state, first thing in its reply, the model and reasoning effort it is actually running:
+
+```text
+回复第一句请如实写出你实际运行的模型名和推理等级。
+```
+
+Nothing is added when the brief already asks for this. Handoffs, council members and one-way messages (`wait_for_reply: false`, `auto_notify: false`) don't get the sentence.
+
+When the reply comes back, the line under the report header compares three sources:
+
+- **派单指定**: the model and effort the dispatch asked for;
+- **自报**: what the first sentence of the reply names (a short opener such as "收到。" before it is fine);
+- **网关记录**: with the Magpie gateway, the model and effort it logged for this turn. Records are matched by the conversation's session id within the turn's time window; when one session carries several client labels, the one that belongs to the target app (`codex`, `claude-desktop`, `claude`) is used.
+
+```text
+[Codex 任务回报] 本轮结束
+⚠️ 模型核对：不一致（模型 网关≠派单、自报≠网关） — 派单指定 gpt-6.2-astra / xhigh，自报 gpt-6.2-astra / xhigh，网关记录 gpt-6-astra / xhigh
+```
+
+| The line starts with | Meaning |
+|---|---|
+| `✅ 模型核对：一致` | Everything that could be compared agrees |
+| `⚠️ 模型核对：不一致（…）` | Something differs; the parentheses name the pair, such as `网关≠派单` (the gateway served another model than the one you asked for) or `自报≠网关` |
+| `❔ 模型核对：未核到网关记录` | No gateway record for this turn: there is no Magpie log on this machine, or the app did not go through the gateway (Antigravity usually doesn't). The dispatch and the self-report are still compared |
+| `ℹ️ 模型核对：无从比对` | Nothing to compare: no model was requested and the reply names none |
+
+Names are compared word by word: `GPT-6.2 Sol`, `gpt-6.2-sol` and `provider/gpt-6.2-sol` agree, a short name such as `opus` agrees with `claude-opus-5-5`, and `gpt-6-astra` does not agree with `gpt-6.2-astra`. The check never holds up or drops a reply. `agy_task_status`, `codex_task_status`, `claude_task_status` and the transcript readers return the same result as `modelCheck`.
+
+**Turning it off.** Pass `model_check: false` on a single dispatch, for example when the first line of the reply must be machine-readable. To turn it off everywhere, set `AGENT_BATON_MODEL_CHECK=0` in your user environment and run `install.ps1` again so the broker restarts with it. A per-call `model_check: true` still turns it on for that call.
 
 ### Replies to sleeping or closed tabs
 
@@ -216,7 +249,8 @@ Most setups need no configuration. The settings people change most often:
 | `AGENT_BATON_STATE_DIR` | Folder for the ledger, logs and queues (default `~/.agent-baton`) |
 | `AGENT_BATON_CLAUDE_EXE`, `AGENT_BATON_CODEX_EXE` | Use a specific `claude` or `codex` executable |
 | `CODEX_HOME` | Codex home folder (default `~/.codex`) |
-| `AGENT_BATON_MAGPIE_USAGE_PATH` | Usage log of the Magpie model gateway, read for the "served model" line (default `~/.config/magpie/usage.jsonl`); if the file doesn't exist the line is left out |
+| `AGENT_BATON_MAGPIE_USAGE_PATH` | Usage log of the Magpie model gateway, read for the "served model" line and the [model check](#model-check) (default `~/.config/magpie/usage.jsonl`); if the file doesn't exist the served-model line is left out and the model check says no gateway record was found |
+| `AGENT_BATON_MODEL_CHECK=0` | Turn the [model check](#model-check) off: briefs no longer ask for the running model and reports leave out the check line (a per-call `model_check` still wins) |
 | `AGENT_BATON_LARK_CLI` | Path to `lark-cli` for Feishu/Lark notifications |
 | `AGENT_BATON_NO_AUTOSTART=1` | Never let a plugin start the broker |
 
@@ -278,7 +312,7 @@ Only threads opened through the Codex relay tab follow the Fast setting of Codex
 npm test          # same as: node --test tests/bridge.test.mjs
 ```
 
-The test suite (42 tests) runs the broker against fake app clients in temporary state folders.
+The test suite (46 tests) runs the broker against fake app clients in temporary state folders.
 
 ```text
 broker/              Broker process and the controller that implements every action

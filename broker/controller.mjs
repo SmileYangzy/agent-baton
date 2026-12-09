@@ -84,6 +84,11 @@ import {
   toMs,
   turnRoundTag,
 } from "../shared/transcript-tools.mjs";
+import {
+  appendModelCheckInstruction,
+  buildModelCheck,
+  resolveModelCheck,
+} from "../shared/model-check.mjs";
 
 const MAX_REPLY_CHARS = 6000;
 const UNMATCHED_STOP_TTL_MS = 60_000;
@@ -93,6 +98,11 @@ const DESKTOP_CAPABILITIES = new Set(["iab", "chrome", "desktop_control", "human
 const RELAY_BIND_TIMEOUT_MS = 10 * 60_000;
 const UNDELIVERABLE_AFTER_MS = 48 * 3600_000;
 const AGY_RETRY_BACKOFF_MS = 2 * 60_000;
+// Gateway `agent` labels of each app's own requests (Claude Desktop tabs log as "claude-desktop", CLI sessions as "claude").
+const GATEWAY_AGENT_LABELS = {
+  codex: /^codex/i,
+  claude: /^claude(?:-|$)/i,
+};
 // Tail of a turn-ending reply that says the sender is still waiting on other work (sub-session, review, background job).
 const WAITING_HINT_RE = /(等待|等候|稍后|收到后|会自动(?:回|发|送|传)|待.{0,8}(?:回报|回复|结果|复核)|正在(?:跑|运行|执行|审|复核)|仍在|尚未完成|还没(?:跑完|完成)|waiting for|will report back|still running)/i;
 
@@ -264,7 +274,7 @@ function parseNewConversationId(stdout) {
   return m ? m[0] : null;
 }
 
-function formatStopMessage(task, { outcome, reason, errorText, replyContent, observedModel, transcriptPath, replyId }) {
+function formatStopMessage(task, { outcome, reason, errorText, replyContent, observedModel, transcriptPath, replyId, modelCheck = null }) {
   const statusLabel = {
     completed: "本轮结束",
     canceled: "已被用户取消",
@@ -273,6 +283,7 @@ function formatStopMessage(task, { outcome, reason, errorText, replyContent, obs
 
   const lines = [
     `[Antigravity 任务回报${turnRoundTag(task.turnSeq, "本会话")}] ${statusLabel}`,
+    ...(modelCheck?.line ? [modelCheck.line] : []),
     `- 标题: ${labelTurnTitle(task.title, task.turnSeq)}`,
     `- 会话ID: ${task.conversationId}`,
     `- 项目: ${task.projectName || task.projectId || "(默认)"}`,
@@ -421,10 +432,11 @@ function servedModelLines(task, served, { requestedModel = null, requestedEffort
   return lines;
 }
 
-function formatClaudeReplyForAgy(task, { outcome, errorText, replyContent, transcriptPath, replyId, served = undefined }) {
+function formatClaudeReplyForAgy(task, { outcome, errorText, replyContent, transcriptPath, replyId, served = undefined, modelCheck = null }) {
   const statusLabel = outcome === "error" ? "执行出错" : "本轮结束";
   const lines = [
     `[Claude 任务回报${turnRoundTag(task.turnSeq, "本会话")}] ${statusLabel}`,
+    ...(modelCheck?.line ? [modelCheck.line] : []),
     `- 标题: ${labelTurnTitle(task.title || task.claudeSessionId, task.turnSeq)}`,
     `- Claude 会话ID: ${task.claudeSessionId}`,
     `- 模式: ${task.mode || "existing"}`,
@@ -450,10 +462,11 @@ function formatClaudeReplyForAgy(task, { outcome, errorText, replyContent, trans
   return lines.join("\n");
 }
 
-function formatCodexReply(task, { outcome, errorText, replyContent, transcriptPath, replyId, served = undefined }) {
+function formatCodexReply(task, { outcome, errorText, replyContent, transcriptPath, replyId, served = undefined, modelCheck = null }) {
   const statusLabel = outcome === "error" ? "执行出错" : "本轮结束";
   const lines = [
     `[Codex 任务回报${turnRoundTag(task.turnSeq, "本线程")}] ${statusLabel}`,
+    ...(modelCheck?.line ? [modelCheck.line] : []),
     `- 标题: ${labelTurnTitle(task.title || task.codexThreadId || task.taskId, task.turnSeq)}`,
     `- Codex 线程ID: ${task.codexThreadId || task.taskId}`,
     `- 模式: ${task.mode || "exec"}${Array.isArray(task.requires) && task.requires.length > 0 ? ` (能力: ${task.requires.join(", ")})` : ""}`,
@@ -939,16 +952,35 @@ export function createBridgeController({
   }
 
   // Served model / effort for one gateway session (Codex thread ID or Claude session ID) inside a time window,
-  // read from the Magpie usage log. Returns null when the log is unavailable or unreadable.
-  function lookupServedSummary(sessionId, { sinceMs = null, untilMs = null } = {}) {
+  // read from the Magpie usage log. Returns null when the log is unavailable or unreadable. With agentKind, records
+  // whose `agent` label belongs to that app are preferred when the session carries several labels.
+  function lookupServedSummary(sessionId, { sinceMs = null, untilMs = null, agentKind = null } = {}) {
     const id = String(sessionId || "").trim();
     if (!id) return null;
     try {
       const scan = lookupServedUsage([{ id, sinceMs }]);
       if (!scan?.available) return null;
-      return summarizeServedEntries(scan.entries.get(id) || [], { sinceMs, untilMs });
+      let entries = scan.entries.get(id) || [];
+      const labelRe = GATEWAY_AGENT_LABELS[agentKind] || null;
+      if (labelRe) {
+        const preferred = entries.filter((e) => typeof e.agent === "string" && labelRe.test(e.agent));
+        if (preferred.length > 0) entries = preferred;
+      }
+      return summarizeServedEntries(entries, { sinceMs, untilMs });
     } catch (err) {
       log(`Served-model lookup failed for ${id}: ${err?.message || err}`);
+      return null;
+    }
+  }
+
+  // Model check for one finished turn: the turn's dispatch, the reply's self-reported model and the gateway record.
+  function modelCheckFor(t, { outcome, replyContent, served, requestedEffort = null }) {
+    if (t?.modelCheck !== true || outcome !== "completed") return null;
+    try {
+      const check = buildModelCheck({ requestedModel: t.requestedModel || null, requestedEffort, replyContent, served });
+      return { ...check, turnSeq: t.turnSeq || 1, checkedAt: new Date().toISOString() };
+    } catch (err) {
+      log(`Model check failed: ${err?.message || err}`);
       return null;
     }
   }
@@ -1356,6 +1388,7 @@ export function createBridgeController({
         served = lookupServedSummary(servedSessionId, {
           sinceMs: typeof pre?.turnStartedAt === "number" ? pre.turnStartedAt : toMs(pre?.createdAt),
           untilMs: Date.now(),
+          agentKind: "codex",
         });
       }
     }
@@ -1415,6 +1448,8 @@ export function createBridgeController({
       if (served !== undefined) t.lastServed = compactServed(served, { turnSeq: t.turnSeq || 1 });
       t.lastReplySummary = summary;
       t.updatedAt = nowIso;
+      const modelCheck = modelCheckFor(t, { outcome, replyContent, served, requestedEffort: t.reasoningEffort || null });
+      if (modelCheck) t.lastModelCheck = modelCheck;
 
       const replyId = crypto.randomUUID();
       const messageText = formatCodexReply(t, {
@@ -1424,6 +1459,7 @@ export function createBridgeController({
         transcriptPath: t.lastTranscriptPath || null,
         replyId,
         served,
+        modelCheck,
       });
 
       const turnTitle = labelTurnTitle(t.title, t.turnSeq);
@@ -1984,6 +2020,14 @@ export function createBridgeController({
       ? decisionTask.bridgeTurnsOutstanding
       : ((decisionTask.status === "running" || decisionTask.status === "waiting_idle") ? 1 : 0);
     const settlesAllBridgeTurns = fullyIdle && await stopSettlesAllBridgeTurns(conversationId, decisionTask);
+    // Gateway record for the model check (looked up before entering the store lock). Antigravity's own traffic does
+    // not normally pass the gateway, so this usually finds nothing and the check says so.
+    const agyServed = decisionTask.modelCheck === true && !isCanceled && !isAbnormal
+      ? lookupServedSummary(conversationId, {
+          sinceMs: typeof decisionTask.turnStartedAt === "number" ? decisionTask.turnStartedAt : toMs(decisionTask.createdAt),
+          untilMs: Date.now(),
+        })
+      : undefined;
 
     // Perform atomic dedupe check + reply enqueue inside a single serialized store mutation.
     const commit = await store.mutate((draft) => {
@@ -2112,6 +2156,8 @@ export function createBridgeController({
       }
 
       const replyId = crypto.randomUUID();
+      const modelCheck = modelCheckFor(t, { outcome, replyContent, served: agyServed });
+      if (modelCheck) t.lastModelCheck = modelCheck;
       const messageText = formatStopMessage(t, {
         outcome,
         reason: reason || "NO_TOOL_CALL",
@@ -2120,6 +2166,7 @@ export function createBridgeController({
         observedModel,
         transcriptPath: effectiveTp,
         replyId,
+        modelCheck,
       });
 
       const nowIso = new Date().toISOString();
@@ -2919,7 +2966,11 @@ export function createBridgeController({
             })
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
-        const fullPrompt = attBlock ? `${promptBody}\n\n${attBlock}` : promptBody;
+        const briefText = attBlock ? `${promptBody}\n\n${attBlock}` : promptBody;
+        // Worker dispatches ask for the running model in the reply's first sentence; handoffs and council members don't.
+        const modelCheckOn = !handoffIntent.handoff && !payload._councilId && payload.autoNotify !== false
+          && resolveModelCheck(payload.modelCheck, env);
+        const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
 
         const targetProjectId = matched?.id || agyAdapter?.projectId || env.ANTIGRAVITY_PROJECT_ID || null;
         const args = ["new-conversation", `--model=${model}`, `--title=${title}`, "--", fullPrompt];
@@ -2951,6 +3002,7 @@ export function createBridgeController({
             requestedModel: model,
             observedModel: null,
             autoNotify,
+            modelCheck: modelCheckOn,
             ...(payload._councilId ? { councilId: String(payload._councilId), councilMemberName: String(payload._councilMemberName || "") } : {}),
             ...(attachments.length > 0 ? { attachments: attachments.map((a) => ({ path: a.path, kind: a.kind, sizeLabel: a.sizeLabel })) } : {}),
             originClaude: isCodexOrigin
@@ -3025,6 +3077,7 @@ export function createBridgeController({
           projectName: matched?.name || null,
           requestedModel: model,
           autoNotify: payload.autoNotify !== false,
+          modelCheck: modelCheckOn,
           attachmentsCount: attachments.length,
           status: earlyStop?.outcome || "running",
           earlyStop,
@@ -3039,7 +3092,11 @@ export function createBridgeController({
         if (!prompt) throw new Error("prompt is required");
         const attachments = prepareAttachments(payload.attachments, { cwd: payload.cwd || process.cwd() });
         const attBlock = formatAttachmentsBlock(attachments, { target: "agy" });
-        const fullPrompt = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+        const briefText = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+        // Only a turn whose reply comes back to the sender can be checked.
+        const willReport = typeof payload.autoNotify === "boolean" ? payload.autoNotify : store.getTask(conversationId)?.autoNotify !== false;
+        const modelCheckOn = willReport && resolveModelCheck(payload.modelCheck, env);
+        const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
 
         return await withConversationSendLock(conversationId, async () => {
           const isAutoFollowup = Boolean(payload.isAutoFollowup);
@@ -3077,6 +3134,7 @@ export function createBridgeController({
               cur.lastError = null;
               if (resolvedTp) cur.transcriptPath = resolvedTp;
               if (model) cur.requestedModel = model;
+              cur.modelCheck = modelCheckOn;
               if (typeof payload.autoNotify === "boolean") cur.autoNotify = payload.autoNotify;
               if (payload.codexThreadId && (payload.originKind === "codex" || !payload.claudeSessionId)) {
                 cur.originCodex = {
@@ -3121,6 +3179,7 @@ export function createBridgeController({
                 requestedModel: model || DEFAULT_MODEL,
                 observedModel: null,
                 autoNotify: payload.autoNotify !== false,
+                modelCheck: modelCheckOn,
                 originClaude: isCodexOrigin
                   ? null
                   : {
@@ -3189,6 +3248,7 @@ export function createBridgeController({
                 cur.terminationReason = prev.terminationReason;
                 cur.lastError = prev.lastError;
                 cur.requestedModel = prev.requestedModel;
+                cur.modelCheck = prev.modelCheck;
                 cur.autoNotify = prev.autoNotify;
                 cur.originClaude = prev.originClaude;
                 cur.replyTarget = prev.replyTarget;
@@ -3233,6 +3293,7 @@ export function createBridgeController({
             status: latest?.status || "running",
             requestedModel: reservation.requestedModel,
             autoNotify: latest?.autoNotify !== false,
+            modelCheck: modelCheckOn,
             turnBaselineStepIndex: reservation.baselineStep,
           };
         });
@@ -3268,6 +3329,7 @@ export function createBridgeController({
           lastError: task.lastError,
           requestedModel: task.requestedModel,
           observedModel: info?.latestReply?.model || info?.lastModel || task.observedModel,
+          modelCheck: task.lastModelCheck || null,
           originClaude: task.originClaude,
           autoFollowupCount: task.autoFollowupCount,
           maxAutoFollowups: task.maxAutoFollowups,
@@ -3453,6 +3515,7 @@ export function createBridgeController({
           conversationId,
           title: task?.title || null,
           transcriptPath: tp,
+          ...(task?.lastModelCheck ? { modelCheck: task.lastModelCheck } : {}),
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,
           ...paging,
@@ -3522,6 +3585,7 @@ export function createBridgeController({
           title: live?.name || task?.title || null,
           cwd: live?.cwd || task?.cwd || null,
           transcriptPath: tp,
+          ...(task?.lastModelCheck ? { modelCheck: task.lastModelCheck } : {}),
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,
         };
@@ -3941,9 +4005,12 @@ export function createBridgeController({
           const originHeader = isCodexOrigin
             ? `[来自 Codex 线程 ${originCodexThreadId} 的消息]`
             : `[来自 Antigravity 会话 ${originAgyId} 的消息]`;
+          const briefText = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+          // Only a turn whose reply comes back can be checked.
+          const modelCheckOn = waitForReply && resolveModelCheck(payload.modelCheck, env);
           const formatted = [
             originHeader,
-            attBlock ? `${prompt}\n\n${attBlock}` : prompt,
+            modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText,
           ].join("\n\n");
           const targetReply = isCodexOrigin
             ? { kind: "codex", threadId: originCodexThreadId }
@@ -3970,6 +4037,7 @@ export function createBridgeController({
               cur.status = "running";
               cur.autoNotify = waitForReply;
               cur.awaitingReply = waitForReply;
+              cur.modelCheck = modelCheckOn;
               cur.lastError = null;
               cur.lastDeliveryError = null;
               if (live.name) cur.title = live.name;
@@ -3990,6 +4058,7 @@ export function createBridgeController({
               status: "running",
               autoNotify: waitForReply,
               awaitingReply: waitForReply,
+              modelCheck: modelCheckOn,
               turnSeq: 1,
               turnStartedAt: Date.now(),
               transcriptBaselineLines: 0,
@@ -4020,6 +4089,7 @@ export function createBridgeController({
                 cur.turnStartedAt = prev.turnStartedAt;
                 cur.status = prev.status;
                 cur.awaitingReply = prev.awaitingReply;
+                cur.modelCheck = prev.modelCheck;
                 cur.autoFollowupCount = prev.autoFollowupCount;
                 cur.updatedAt = new Date().toISOString();
               } else {
@@ -4043,6 +4113,7 @@ export function createBridgeController({
             originAgyConversationId: isCodexOrigin ? null : originAgyId,
             ...(isCodexOrigin ? { originCodexThreadId } : {}),
             awaitingReply: waitForReply,
+            modelCheck: modelCheckOn,
             delivered: true,
             msgId: delivery.msgId,
             status: "running",
@@ -4082,7 +4153,11 @@ export function createBridgeController({
             })
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
-        const fullPrompt = attBlock ? `${promptBody}\n\n${attBlock}` : promptBody;
+        const briefText = attBlock ? `${promptBody}\n\n${attBlock}` : promptBody;
+        // Worker dispatches ask for the running model in the reply's first sentence; handoffs and council members don't.
+        const modelCheckOn = !handoffIntent.handoff && !payload._councilId && payload.autoNotify !== false
+          && resolveModelCheck(payload.modelCheck, env);
+        const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
         const titlePrefix = isCodexOrigin ? "[Codex]" : "[Antigravity]";
         const title = String(payload.title || "").trim()
           || `${titlePrefix} ${prompt.replace(/\s+/g, " ").slice(0, 44)}`;
@@ -4158,6 +4233,7 @@ export function createBridgeController({
               title,
               requestedModel: model,
               requestedEffort: effort,
+              modelCheck: modelCheckOn,
               status: "relaying",
               boundClaudeSessionId: null,
               createdAt: now,
@@ -4293,6 +4369,7 @@ export function createBridgeController({
               ...(bgBrief?.filePath ? { briefPath: bgBrief.filePath } : {}),
               requestedModel: model,
               requestedEffort: effort,
+              modelCheck: modelCheckOn,
               originAgyConversationId: isCodexOrigin ? null : originAgyId,
               ...(isCodexOrigin ? { originCodexThreadId } : {}),
               replyTarget: structuredClone(targetReply),
@@ -4401,6 +4478,7 @@ export function createBridgeController({
             existing.replyTarget = resolvedTarget;
             existing.autoNotify = relayAutoNotify;
             existing.awaitingReply = relayAutoNotify;
+            existing.modelCheck = relay.modelCheck === true;
             existing.status = "running";
             existing.turnSeq = (Number.isInteger(existing.turnSeq) ? existing.turnSeq : 0) + 1;
             existing.turnStartedAt = Date.now();
@@ -4413,6 +4491,7 @@ export function createBridgeController({
               mode: "desktop_relay",
               requestedModel: relay.requestedModel || null,
               requestedEffort: relay.requestedEffort || null,
+              modelCheck: relay.modelCheck === true,
               originAgyConversationId: relay.originAgyConversationId || null,
               ...(relay.originCodexThreadId ? { originCodexThreadId: relay.originCodexThreadId } : {}),
               replyTarget: resolvedTarget,
@@ -4524,6 +4603,7 @@ export function createBridgeController({
           ? lookupServedSummary(sessionId, {
               sinceMs: typeof existing.turnStartedAt === "number" ? existing.turnStartedAt : toMs(existing.createdAt),
               untilMs: Date.now(),
+              agentKind: "claude",
             })
           : undefined;
         const applyServed = (t) => {
@@ -4646,6 +4726,8 @@ export function createBridgeController({
             idempotencyKey: `bridge-cc-${sessionId.slice(0, 8)}-${t.turnSeq || 1}`,
           };
 
+          const modelCheck = modelCheckFor(t, { outcome, replyContent, served: servedClaude, requestedEffort: t.requestedEffort || null });
+          if (modelCheck) t.lastModelCheck = modelCheck;
           const messageText = formatClaudeReplyForAgy(t, {
             outcome,
             errorText: isFailure ? (errorText || "StopFailure") : "",
@@ -4653,6 +4735,7 @@ export function createBridgeController({
             transcriptPath: payload.transcript_path || null,
             replyId,
             served: servedClaude,
+            modelCheck,
           });
 
           // Re-homed reverse task targeting another Claude session (e.g. Neon handed back to fresh Opus).
@@ -5704,6 +5787,7 @@ export function createBridgeController({
           : "exec";
         const model = payload.model ? String(payload.model).trim() : null;
         const reasoningEffort = payload.reasoningEffort ? String(payload.reasoningEffort).trim() : null;
+        const modelCheckOn = resolveModelCheck(payload.modelCheck, env);
         // Bridge-started runs never inherit the Fast choice the Codex UIs write into ~/.codex/config.toml.
         const serviceTier = normalizeCodexServiceTier(payload.serviceTier ?? (payload.fast === true ? "priority" : "default"));
         const sandbox = payload.sandbox ? String(payload.sandbox).trim() : null;
@@ -5718,7 +5802,8 @@ export function createBridgeController({
           const deliveryId = crypto.randomUUID();
           const attBlock = formatAttachmentsBlock(attachments, { target: "codex" });
           const takeoverHint = "\n\n[Agent Baton 提示] 若执行过程中需要用户登录、2FA、验证码、支付或人工决策，请先调用 MCP 工具 `bridge_mark_waiting_for_user`（说明原因和操作指引）再暂停等待用户；用户让你继续后完成任务并结束本轮，Stop hook 会自动回报发起端。";
-          const desktopPrompt = `${attBlock ? `${prompt}\n\n${attBlock}` : prompt}${takeoverHint}`;
+          const relayBrief = `${attBlock ? `${prompt}\n\n${attBlock}` : prompt}${takeoverHint}`;
+          const desktopPrompt = modelCheckOn ? appendModelCheckInstruction(relayBrief).text : relayBrief;
           const relayOnline = isCodexRelayOnline();
 
           await store.mutate((draft) => {
@@ -5731,6 +5816,7 @@ export function createBridgeController({
               requires,
               requestedModel: model,
               reasoningEffort,
+              modelCheck: modelCheckOn,
               observedModel: null,
               replyTarget,
               deliveryId,
@@ -5777,6 +5863,7 @@ export function createBridgeController({
             requires,
             relayOnline,
             relayWoken,
+            modelCheck: modelCheckOn,
             status: relayOnline ? "relaying" : "waiting_for_desktop",
             hint: relayOnline
               ? "Dispatched to Codex Desktop Relay. The newly created Codex Desktop thread will report back automatically via Stop hook."
@@ -5786,7 +5873,8 @@ export function createBridgeController({
 
         // Persistent (non-ephemeral) `codex exec --json` mode: creates a real Codex thread persisted in state_5.sqlite.
         const attBlock = formatAttachmentsBlock(attachments, { target: "codex" });
-        const fullPrompt = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+        const briefText = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+        const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
         const outputPath = path.join(getStateDir(env), "codex-runs", `${taskId}-turn1.md`);
 
         const execTurnStartedAt = Date.now();
@@ -5822,6 +5910,7 @@ export function createBridgeController({
               reasoningEffort,
               serviceTier,
               sandbox,
+              modelCheck: modelCheckOn,
               observedModel: null,
               replyTarget,
               outputPath,
@@ -5894,6 +5983,7 @@ export function createBridgeController({
           requestedModel: model,
           reasoningEffort,
           serviceTier,
+          modelCheck: modelCheckOn,
           attachmentsCount: attachments.length,
           status: earlyStop?.outcome || "running",
           earlyStop,
@@ -5926,7 +6016,10 @@ export function createBridgeController({
           // Validate attachments BEFORE mutating state.
           const attachments = prepareAttachments(payload.attachments, { cwd });
           const attBlock = formatAttachmentsBlock(attachments, { target: "codex" });
-          const fullPrompt = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+          const briefText = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
+          // Only a turn whose reply comes back can be checked.
+          const modelCheckOn = payload.waitForReply !== false && resolveModelCheck(payload.modelCheck, env);
+          const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
 
           const requestedMode = String(payload.mode || "auto").trim().toLowerCase();
           if (!["auto", "desktop_relay", "exec", "queue"].includes(requestedMode)) {
@@ -5961,6 +6054,7 @@ export function createBridgeController({
               if (replyTarget) cur.replyTarget = structuredClone(replyTarget);
               if (model) cur.requestedModel = model;
               if (reasoningEffort) cur.reasoningEffort = reasoningEffort;
+              cur.modelCheck = modelCheckOn;
               cur.updatedAt = nowIso;
               return { existed: true, previous, turnSeq: cur.turnSeq, taskId: cur.taskId };
             }
@@ -5974,6 +6068,7 @@ export function createBridgeController({
               requires: [],
               requestedModel: model,
               reasoningEffort,
+              modelCheck: modelCheckOn,
               observedModel: meta?.model || null,
               replyTarget,
               status: effectiveMode === "desktop_relay" ? (isCodexRelayOnline() ? "relaying" : "waiting_for_desktop") : "running",
@@ -6032,6 +6127,7 @@ export function createBridgeController({
               turnSeq: reservation.turnSeq,
               relayOnline,
               relayWoken,
+              modelCheck: modelCheckOn,
               status: relayOnline ? "relaying" : "waiting_for_desktop",
             };
           }
@@ -6047,6 +6143,7 @@ export function createBridgeController({
               mode: "queue",
               turnSeq: reservation.turnSeq,
               queued: true,
+              modelCheck: modelCheckOn,
               status: "running",
             };
           }
@@ -6118,6 +6215,7 @@ export function createBridgeController({
             codexThreadId,
             mode: "exec",
             turnSeq: reservation.turnSeq,
+            modelCheck: modelCheckOn,
             status: "running",
           };
         });
@@ -6165,6 +6263,7 @@ export function createBridgeController({
                 requestedEffort: t.reasoningEffort || null,
                 observedModel: t.observedModel || s?.primary?.served || null,
                 observedEffort: t.observedEffort || s?.primary?.effort || null,
+                modelCheck: t.lastModelCheck?.verdict || null,
                 updatedAt: t.updatedAt,
               };
             }),
@@ -6252,6 +6351,7 @@ export function createBridgeController({
           cwd: meta?.cwd || task?.cwd || null,
           source: meta?.source || task?.mode || null,
           model: meta?.model || task?.observedModel || task?.requestedModel || null,
+          ...(task?.lastModelCheck ? { modelCheck: task.lastModelCheck } : {}),
           rolloutPath: rp,
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,

@@ -10,6 +10,12 @@ import {
 } from "../shared/claude-pipe.mjs";
 import { MCP_AFTER_SEND, startMcpStdioServer } from "../shared/mcp-stdio.mjs";
 
+const MODEL_CHECK_PARAM = {
+  type: "boolean",
+  description: "Model check (default true; AGENT_BATON_MODEL_CHECK=0 turns it off everywhere): the brief asks the receiver to state its running model and reasoning effort in the reply's first sentence, and the report's second line compares that with this dispatch and the gateway log. Pass false when the reply's first line must stay machine-readable.",
+};
+const modelCheckArg = (args) => (typeof args.model_check === "boolean" ? { modelCheck: args.model_check } : {});
+
 export function resolveCallingClaudeSession(explicitSessionId = null, env = process.env, ppid = process.ppid) {
   if (typeof explicitSessionId === "string" && explicitSessionId.trim()) {
     const id = explicitSessionId.trim();
@@ -130,6 +136,7 @@ if (isDirectRun) {
               items: { type: "string" },
               description: "Optional local file paths (PNG/JPG/PDF/logs/etc.) verified on disk and attached so Antigravity reads them directly with read_file.",
             },
+            model_check: MODEL_CHECK_PARAM,
             claude_session_id: {
               type: "string",
               description: "Originating Claude session UUID so replies return to this exact tab (recommended when invoking via agy-dispatch skill).",
@@ -173,6 +180,7 @@ if (isDirectRun) {
               items: { type: "string" },
               description: "Optional local file paths (PNG/JPG/PDF/logs/etc.) verified on disk and attached for Antigravity's read_file.",
             },
+            model_check: MODEL_CHECK_PARAM,
           },
           required: ["conversation_id", "prompt"],
         },
@@ -568,6 +576,7 @@ if (isDirectRun) {
             mode: { type: "string", enum: ["auto", "desktop_relay", "exec"], description: "auto (default) | desktop_relay | exec." },
             attachments: { type: "array", items: { type: "string" }, description: "Optional local file/image paths (images passed via -i to exec)." },
             timeout_sec: { type: "integer", description: "Timeout in seconds (default 1800, max 3600)." },
+            model_check: MODEL_CHECK_PARAM,
             claude_session_id: { type: "string", description: "Originating Claude session UUID so replies return automatically." },
           },
           required: ["prompt"],
@@ -588,6 +597,7 @@ if (isDirectRun) {
             attachments: { type: "array", items: { type: "string" } },
             cwd: { type: "string" },
             wait_for_reply: { type: "boolean" },
+            model_check: MODEL_CHECK_PARAM,
             claude_session_id: { type: "string" },
           },
           required: ["codex_thread_id", "prompt"],
@@ -676,6 +686,7 @@ if (isDirectRun) {
           model: args.model || DEFAULT_MODEL,
           autoNotify: args.auto_notify !== false,
           ...(typeof args.handoff === "boolean" ? { handoff: args.handoff } : {}),
+          ...modelCheckArg(args),
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           claudeSessionId: caller.sessionId,
           claudeSessionName: caller.name,
@@ -694,6 +705,7 @@ if (isDirectRun) {
           isAutoFollowup: Boolean(args.is_auto_followup),
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           ...(typeof args.auto_notify === "boolean" ? { autoNotify: args.auto_notify } : {}),
+          ...modelCheckArg(args),
         }, { timeoutMs: 50_000 });
       },
 
@@ -909,6 +921,7 @@ if (isDirectRun) {
           mode: args.mode || "auto",
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           timeoutSec: args.timeout_sec,
+          ...modelCheckArg(args),
         }, { timeoutMs: 45_000 });
       },
 
@@ -926,6 +939,7 @@ if (isDirectRun) {
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           cwd: args.cwd || caller?.cwd || process.cwd(),
           waitForReply: args.wait_for_reply !== false,
+          ...modelCheckArg(args),
         }, { timeoutMs: 45_000 });
       },
 

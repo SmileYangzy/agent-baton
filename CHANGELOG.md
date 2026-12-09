@@ -2,6 +2,12 @@
 
 All notable changes to Agent Baton. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Model check.** Briefs sent with the six dispatch tools end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply (not added when the brief already asks; never added to handoffs, council members or messages that expect no reply). Each report's second line compares the dispatch, that self-report and the Magpie gateway's record of the turn, matched by session id, time window and client label, and flags any difference. A missing gateway record is reported as such and never blocks the reply. The result is also kept on the task and returned by the status and transcript tools.
+- `model_check` argument on the six dispatch tools, and the `AGENT_BATON_MODEL_CHECK=0` environment variable to turn the check off.
+
 ## [1.0.0] - 2026-12-09
 
 First public release.
@@ -27,4 +33,5 @@ First public release.
 - **A standalone broker.** It runs on a per-user named pipe, starts through WMI and gives every child process a clean environment. A maintenance pass runs every minute.
 - **Installer, uninstaller and tests.** 42 tests, run in CI on Windows with Node 20, 22 and 24.
 
+[Unreleased]: https://github.com/SmileYangzy/agent-baton/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/SmileYangzy/agent-baton/releases/tag/v1.0.0

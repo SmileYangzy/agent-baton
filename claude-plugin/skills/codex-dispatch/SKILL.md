@@ -31,5 +31,6 @@ description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in b
 
 - 追问已有线程：`codex_send_message({ codex_thread_id, prompt, claude_session_id: "${CLAUDE_SESSION_ID}" })`
 - 查状态 / 查 Relay 在线：`codex_task_status({ codex_thread_id })`（含最近一轮与全线程的实际服务模型和推理等级，按会话读自 Magpie 网关 `usage.jsonl`；完成回报里也有“实际服务”一行，同一线程第 N 轮的回报标题带轮次）
+- 模型核对：派单时任务书末尾会自动请对方在回复第一句写出实际运行的模型名和推理等级；回报第二行把自报、派单指定和网关记录放在一起比（`✅ 一致` / `⚠️ 不一致（…）` / `❔ 未核到网关记录` / `ℹ️ 无从比对`）。看到 ⚠️ 先告诉用户实际是哪个模型在答，再决定用不用这份结果。只有回复第一行必须是机器可读格式时才传 `model_check: false`。
 - 读干净对话记录（自动剔除 AGENTS.md 模板噪声）：`codex_read_thread({ codex_thread_id, tail_turns: 6 })`
 - 读跨端共享项目记忆：`read_project_memory({ cwd })`

@@ -37,6 +37,14 @@ import {
   summarizeServedEntries,
 } from "../shared/transcript-tools.mjs";
 import {
+  MODEL_CHECK_INSTRUCTION,
+  appendModelCheckInstruction,
+  asksForModelSelfReport,
+  parseSelfReport,
+  resolveModelCheck,
+  sameModel,
+} from "../shared/model-check.mjs";
+import {
   createBridgeController,
   startBridgeServer,
 } from "../broker/controller.mjs";
@@ -4344,6 +4352,316 @@ test("review fixes (round 2): among a tab's earlier CLI ids, the worker still wa
     assert.equal(ctrl.store.getClaudeTask(NEW)?.awaitingReply, false);
     assert.equal(ctrl.store.getClaudeTask(DONE)?.title, "finished worker");
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Real gateway records cut from a Magpie usage log, with host, key, provider, request and session ids replaced and the
+// timestamps shifted (tests/fixtures/magpie-usage-sample.jsonl). Sessions in the sample:
+const USAGE_FIXTURE = path.join(REPO_ROOT, "tests", "fixtures", "magpie-usage-sample.jsonl");
+const FIXTURE_SOL_THREAD = "01a30000-aaaa-7aaa-8aaa-00000000000a"; // Codex thread: 5 requests served gpt-6.2-sol / xhigh
+const FIXTURE_ASTRA_THREAD = "01a30000-cccc-7ccc-8ccc-00000000000c"; // Codex thread: 5 requests served the off-table gpt-6-astra
+const FIXTURE_DESKTOP_SESSION = "5e550000-dddd-4ddd-8ddd-00000000000d"; // Claude Desktop tab whose requests went to gpt-6.2-sol
+// The sample also holds a second Codex thread (…000b) running gpt-6.2-sol in the same minutes as the first one.
+
+test("model check: the dispatch sentence, its off switch, and reading the reply's self-report", () => {
+  const once = appendModelCheckInstruction("复核 docs/design.md 的接口设计。\n");
+  assert.equal(once.appended, true);
+  assert.ok(once.text.endsWith(`。\n\n${MODEL_CHECK_INSTRUCTION}`), once.text);
+  assert.equal(appendModelCheckInstruction(once.text).appended, false, "never added twice");
+  for (const brief of [
+    "开工前先说明你当前使用的模型。",
+    "State the model you are actually running in your first sentence.",
+    "In the first sentence of your reply, name your model.",
+  ]) assert.equal(asksForModelSelfReport(brief), true, brief);
+  // Briefs about models are not requests for a self-report.
+  for (const brief of [
+    "请说明当前模型的过拟合原因。",
+    "train.py 开头加载模型。",
+    "Rewrite the abstract so the first sentence introduces the model.",
+  ]) assert.equal(asksForModelSelfReport(brief), false, brief);
+
+  assert.equal(resolveModelCheck(undefined, {}), true);
+  for (const v of ["0", "off", "false", "No"]) assert.equal(resolveModelCheck(undefined, { AGENT_BATON_MODEL_CHECK: v }), false, v);
+  assert.equal(resolveModelCheck(true, { AGENT_BATON_MODEL_CHECK: "0" }), true, "a per-call true wins");
+  assert.equal(resolveModelCheck(false, {}), false, "a per-call false wins");
+
+  for (const [reply, model, effort] of [
+    ["我实际运行的模型是 gpt-6.2-sol，推理等级 xhigh。\n结论如下。", "gpt-6.2-sol", "xhigh"],
+    ["收到。我实际运行的是 GPT-6.2 Sol，推理等级为 xhigh。", "GPT-6.2 Sol", "xhigh"],
+    ["**Model:** Claude Opus 5.5. Effort: max.", "Claude Opus 5.5", "max"],
+    ["我是 Codex，基于 GPT-6.2 Sol，推理等级 高。", "GPT-6.2 Sol", "high"],
+    ["派单要求 gpt-6.2-astra，但我实际运行的是 gpt-6-astra，推理等级 xhigh。", "gpt-6-astra", "xhigh"],
+    ["Gemini 4 Neon（gemini-4-neon-xhigh）。", "Gemini 4 Neon", "xhigh"],
+  ]) {
+    const got = parseSelfReport(reply);
+    assert.deepEqual([got?.model, got?.effort], [model, effort], reply);
+  }
+  assert.equal(parseSelfReport("好的，开始工作。"), null);
+  assert.equal(parseSelfReport(`${"背景说明。".repeat(70)}我运行的是 gpt-6.2-sol。`), null, "only the head of the reply counts");
+
+  assert.equal(sameModel("GPT-6.2 Sol", "provider-a/gpt-6.2-sol"), true);
+  assert.equal(sameModel("opus", "claude-opus-5-5"), true);
+  assert.equal(sameModel("gemini-4-neon-xhigh", "Gemini 4 Neon"), true);
+  assert.equal(sameModel("gpt-6-astra", "gpt-6.2-astra"), false);
+  assert.equal(sameModel("claude-fable-5-2", "claude-opus-5-5"), false);
+  assert.equal(sameModel("picker-model-12[1m]", "gpt-6.2-sol"), null, "opaque ids are not compared");
+});
+
+test("model check against real gateway records: consistent, inconsistent and no record", async () => {
+  const dir = tempDir("baton-model-check-");
+  const usagePath = path.join(dir, "usage.jsonl");
+  fs.copyFileSync(USAGE_FIXTURE, usagePath);
+  const transcriptPath = path.join(dir, "agy-transcript.jsonl");
+  const claudeOrigin = "2b2b2b2b-0000-4000-8000-000000000001";
+  const agyOrigin = "3c3c3c3c-0000-4000-8000-000000000002";
+  const agyCid = "4d4d4d4d-0000-4000-8000-000000000003";
+  const deliveries = [];
+  const agyBriefs = [];
+  const agySent = [];
+  const execRuns = [];
+  let nextThread = null;
+  let bgSpawned = false;
+  const ctrl = createBridgeController({
+    env: { ...process.env, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_MAGPIE_USAGE_PATH: usagePath, AGENT_BATON_MODEL_CHECK: "" },
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    deliverToClaude: async (sid, text, opts) => { deliveries.push({ sid, text }); return { delivered: true, msgId: opts?.msgId || "m", sessionId: sid }; },
+    runAgentApi: async (subArgs) => {
+      if (subArgs[0] === "new-conversation") {
+        agyBriefs.push(subArgs.at(-1));
+        return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: agyCid } } }), stderr: "" };
+      }
+      if (subArgs[0] === "send-message") agySent.push({ cid: subArgs[3], text: subArgs[4] });
+      return { code: 0, timedOut: false, stdout: "{}", stderr: "" };
+    },
+    launchCodexExec: (opts) => {
+      let finish;
+      const completion = new Promise((res) => { finish = res; });
+      execRuns.push({ prompt: opts.prompt, threadId: nextThread, finish });
+      return { pid: 1, threadIdPromise: Promise.resolve(nextThread), completion };
+    },
+    findCodexRollout: async () => null,
+    spawnClaudeBg: async () => { bgSpawned = true; return { code: 0, timedOut: false, stdout: `backgrounded · ${FIXTURE_DESKTOP_SESSION.slice(0, 8)} · x`, stderr: "" }; },
+    inspectClaudeTrust: () => ({ configFound: false, trusted: true }),
+    listClaudeSessions: () => (bgSpawned ? [{ pid: 1, sessionId: FIXTURE_DESKTOP_SESSION, jobId: FIXTURE_DESKTOP_SESSION.slice(0, 8), cwd: dir, name: "bg", status: "idle", entrypoint: "cli", updatedAt: Date.now() }] : []),
+    findClaudeSession: () => null,
+    listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
+    resolveTranscript: () => transcriptPath,
+    readTranscript: (tp, opts) => readTranscriptInfo(tp, opts),
+    log: () => {},
+  });
+  const finishCodexTurn = async (threadId, startedAt, output) => {
+    await ctrl.store.mutate((draft) => { draft.codexTasks[threadId].turnStartedAt = Date.parse(startedAt); });
+    execRuns.find((r) => r.threadId === threadId).finish({ ok: true, outcome: "completed", threadId, output, error: null });
+    await new Promise((r) => setTimeout(r, 60));
+  };
+
+  try {
+    // 1. Consistent: the dispatch, the self-report and the gateway all say gpt-6.2-sol / xhigh. The other thread's
+    //    requests in the same minutes are not counted (5 requests, not 8).
+    nextThread = FIXTURE_SOL_THREAD;
+    const sol = await ctrl.handleAction("codex_new_task", {
+      originKind: "claude", claudeSessionId: claudeOrigin, prompt: "复核 parser.ts 的边界条件。", cwd: dir,
+      model: "gpt-6.2-sol", reasoningEffort: "xhigh", mode: "exec",
+    });
+    assert.equal(sol.modelCheck, true);
+    assert.equal(execRuns[0].prompt, `复核 parser.ts 的边界条件。\n\n${MODEL_CHECK_INSTRUCTION}`);
+    await finishCodexTurn(FIXTURE_SOL_THREAD, "2026-01-20T10:21:40+08:00", "我实际运行的模型是 gpt-6.2-sol，推理等级 xhigh。\n边界条件都有覆盖。");
+    const solReport = deliveries.at(-1).text;
+    assert.equal(solReport.split("\n")[0], "[Codex 任务回报] 本轮结束");
+    assert.equal(solReport.split("\n")[1], "✅ 模型核对：一致 — 派单指定 gpt-6.2-sol / xhigh，自报 gpt-6.2-sol / xhigh，网关记录 gpt-6.2-sol / xhigh");
+    assert.ok(solReport.includes("- 实际服务: gpt-6.2-sol / xhigh（本轮 5 次请求全部如此"), solReport);
+    assert.equal(ctrl.store.getCodexTask(FIXTURE_SOL_THREAD).lastModelCheck.verdict, "match");
+
+    // 2. Inconsistent: asked for gpt-6.2-astra and the worker believes it is gpt-6.2-astra, but the gateway served
+    //    gpt-6-astra. The brief already asks for the self-report, so the sentence is not added a second time.
+    nextThread = FIXTURE_ASTRA_THREAD;
+    await ctrl.handleAction("codex_new_task", {
+      originKind: "claude", claudeSessionId: claudeOrigin, cwd: dir, model: "gpt-6.2-astra", reasoningEffort: "xhigh", mode: "exec",
+      prompt: `审查合同草案。\n${MODEL_CHECK_INSTRUCTION}`,
+    });
+    assert.equal(execRuns[1].prompt.split(MODEL_CHECK_INSTRUCTION).length, 2, "the sentence appears once");
+    await finishCodexTurn(FIXTURE_ASTRA_THREAD, "2026-01-14T12:45:50+08:00", "我实际运行的模型是 gpt-6.2-astra，推理等级 xhigh。\n合同没有问题。");
+    assert.equal(deliveries.at(-1).text.split("\n")[1],
+      "⚠️ 模型核对：不一致（模型 网关≠派单、自报≠网关） — 派单指定 gpt-6.2-astra / xhigh，自报 gpt-6.2-astra / xhigh，网关记录 gpt-6-astra / xhigh");
+    const astraStatus = await ctrl.handleAction("codex_task_status", { codexThreadId: FIXTURE_ASTRA_THREAD });
+    assert.equal(astraStatus.task.lastModelCheck.verdict, "mismatch");
+    assert.equal(astraStatus.task.lastModelCheck.gateway.model, "gpt-6-astra");
+    const listedRow = (await ctrl.handleAction("codex_task_status", {})).tasks.find((t) => t.codexThreadId === FIXTURE_ASTRA_THREAD);
+    assert.equal(listedRow.modelCheck, "mismatch");
+
+    // 3. No gateway record: Antigravity's own traffic does not pass the gateway. The reply still arrives in full.
+    const agy = await ctrl.handleAction("new_task", { prompt: "复核 docs/design.md。", cwd: dir, claudeSessionId: claudeOrigin });
+    assert.equal(agy.modelCheck, true);
+    assert.equal(agyBriefs[0], `复核 docs/design.md。\n\n${MODEL_CHECK_INSTRUCTION}`);
+    fs.writeFileSync(transcriptPath, JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", model: "gemini-4-neon-xhigh", content: "我实际运行的模型是 Gemini 4 Neon，推理等级 xhigh。\n设计文档没有问题。" }) + "\n", "utf8");
+    await ctrl.handleAction("stop_event", { conversationId: agyCid, transcriptPath, modelName: "gemini-4-neon-xhigh", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+    const agyReport = deliveries.at(-1).text;
+    assert.match(agyReport.split("\n")[0], /^\[Antigravity 任务回报\] 本轮结束/);
+    assert.equal(agyReport.split("\n")[1], "❔ 模型核对：未核到网关记录 — 派单指定 gemini-4-neon-xhigh，自报 Gemini 4 Neon / xhigh，网关记录 未核到（网关日志里没有这一轮的请求）");
+    assert.ok(agyReport.includes("设计文档没有问题。"));
+    assert.equal((await ctrl.handleAction("task_status", { conversationId: agyCid })).modelCheck.verdict, "no_gateway_record");
+    assert.equal((await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid })).modelCheck.verdict, "no_gateway_record");
+
+    // 4. A Claude worker asked for Opus, but its tab's requests went to gpt-6.2-sol (gateway label claude-desktop).
+    await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "补单元测试。", cwd: dir, model: "claude-opus-5-5", effort: "max", mode: "background" });
+    await ctrl.store.mutate((draft) => { draft.claudeTasks[FIXTURE_DESKTOP_SESSION].turnStartedAt = Date.parse("2026-01-20T10:12:50+08:00"); });
+    await ctrl.handleAction("claude_stop_event", { session_id: FIXTURE_DESKTOP_SESSION, hook_event_name: "Stop", last_assistant_message: "Running gpt-6.2-sol at xhigh effort.\nTests added." });
+    assert.equal(agySent.at(-1).cid, agyOrigin);
+    assert.equal(agySent.at(-1).text.split("\n")[1],
+      "⚠️ 模型核对：不一致（模型 网关≠派单、自报≠派单；推理等级 网关≠派单、自报≠派单） — 派单指定 claude-opus-5-5 / max，自报 gpt-6.2-sol / xhigh，网关记录 gpt-6.2-sol / xhigh");
+    assert.equal((await ctrl.handleAction("claude_task_status", { claudeSessionId: FIXTURE_DESKTOP_SESSION })).task.lastModelCheck.verdict, "mismatch");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("model check switches: environment off, per-call override, one-way messages, handoffs and an unreadable gateway log", async () => {
+  const dir = tempDir("baton-model-check-off-");
+  const claudeOrigin = "2b2b2b2b-0000-4000-8000-000000000011";
+  const deliveries = [];
+  const execRuns = [];
+  const agyBriefs = [];
+  const ctrl = createBridgeController({
+    env: {
+      ...process.env,
+      AGENT_BATON_STATE_DIR: dir,
+      AGENT_BATON_CLAUDE_PROJECTS_DIR: path.join(dir, "claude-projects"),
+      AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "missing-usage.jsonl"),
+      AGENT_BATON_MODEL_CHECK: "off",
+    },
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    deliverToClaude: async (sid, text, opts) => { deliveries.push({ sid, text }); return { delivered: true, msgId: opts?.msgId || "m", sessionId: sid }; },
+    runAgentApi: async (subArgs) => {
+      if (subArgs[0] !== "new-conversation") return { code: 0, timedOut: false, stdout: "{}", stderr: "" };
+      agyBriefs.push(subArgs.at(-1));
+      return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: `5f5f5f5f-0000-4000-8000-00000000000${agyBriefs.length}` } } }), stderr: "" };
+    },
+    launchCodexExec: (opts) => {
+      const threadId = opts.resumeThreadId || `01a3ffff-0000-7000-8000-00000000000${execRuns.length + 1}`;
+      let finish;
+      const completion = new Promise((res) => { finish = res; });
+      execRuns.push({ prompt: opts.prompt, threadId, finish });
+      return { pid: 1, threadIdPromise: Promise.resolve(threadId), completion };
+    },
+    findCodexRollout: async () => null,
+    listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
+    resolveTranscript: () => null,
+    log: () => {},
+  });
+  const finish = async (run, output) => {
+    run.finish({ ok: true, outcome: "completed", threadId: run.threadId, output, error: null });
+    await new Promise((r) => setTimeout(r, 60));
+  };
+  try {
+    // AGENT_BATON_MODEL_CHECK=off: no sentence in the brief and no check line in the report.
+    const off = await ctrl.handleAction("codex_new_task", { originKind: "claude", claudeSessionId: claudeOrigin, prompt: "只回答 OK。", cwd: dir, mode: "exec" });
+    assert.equal(off.modelCheck, false);
+    assert.equal(execRuns[0].prompt, "只回答 OK。");
+    await finish(execRuns[0], "OK");
+    assert.match(deliveries.at(-1).text.split("\n")[1], /^- 标题: /);
+
+    // A per-call true wins over the environment; when the gateway log cannot be read the report says so.
+    const on = await ctrl.handleAction("codex_new_task", { originKind: "claude", claudeSessionId: claudeOrigin, prompt: "复核一下。", cwd: dir, mode: "exec", modelCheck: true });
+    assert.equal(on.modelCheck, true);
+    assert.ok(execRuns[1].prompt.endsWith(`\n\n${MODEL_CHECK_INSTRUCTION}`));
+    await finish(execRuns[1], "我实际运行的模型是 gpt-6.2-sol，推理等级 xhigh。");
+    assert.equal(deliveries.at(-1).text.split("\n")[1],
+      "❔ 模型核对：未核到网关记录 — 派单指定 未指定（用对方默认），自报 gpt-6.2-sol / xhigh，网关记录 未核到（读不到 Magpie 网关日志）");
+
+    // A follow-up nobody waits for carries no sentence, even when asked for.
+    const oneWay = await ctrl.handleAction("codex_send_message", { originKind: "claude", claudeSessionId: claudeOrigin, codexThreadId: execRuns[1].threadId, prompt: "顺便记一下。", mode: "exec", waitForReply: false, modelCheck: true });
+    assert.equal(oneWay.modelCheck, false);
+    assert.equal(execRuns[2].prompt, "顺便记一下。");
+
+    // Handoffs never get it: the new lead talks to the user instead of replying to the dispatcher.
+    await ctrl.handleAction("new_task", { prompt: "接手主控。", cwd: dir, claudeSessionId: claudeOrigin, autoNotify: false, handoff: true, modelCheck: true });
+    assert.ok(agyBriefs.length === 1 && !agyBriefs[0].includes(MODEL_CHECK_INSTRUCTION));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("model check: every dispatch tool of the three MCP servers takes model_check and passes it to the broker", async () => {
+  const dir = tempDir("baton-model-check-mcp-");
+  const brokerPipe = testPipePath();
+  const testEnv = {
+    ...process.env,
+    AGENT_BATON_STATE_DIR: dir,
+    AGENT_BATON_PIPE: brokerPipe,
+    AGENT_BATON_NO_AUTOSTART: "1",
+    AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "missing-usage.jsonl"),
+    AGENT_BATON_MODEL_CHECK: "",
+  };
+  const briefs = [];
+  const ctrl = createBridgeController({
+    env: testEnv,
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    runAgentApi: async (subArgs) => {
+      briefs.push(subArgs.at(-1));
+      return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: `6a6a6a6a-0000-4000-8000-00000000000${briefs.length}` } } }), stderr: "" };
+    },
+    listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
+    log: () => {},
+  });
+  const srv = await startBridgeServer({ pipePath: brokerPipe, controller: ctrl, log: () => {} });
+  const children = [];
+  const startServer = (plugin, script) => {
+    const staged = path.join(dir, plugin);
+    fs.cpSync(path.join(REPO_ROOT, plugin), staged, { recursive: true });
+    fs.cpSync(path.join(REPO_ROOT, "shared"), path.join(staged, "shared"), { recursive: true });
+    const child = spawn(process.execPath, [path.join(staged, "scripts", script)], { env: testEnv, stdio: ["pipe", "pipe", "pipe"] });
+    children.push(child);
+    const waiting = new Map();
+    let buf = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        waiting.get(msg.id)?.(msg);
+        waiting.delete(msg.id);
+      }
+    });
+    let id = 0;
+    return (method, params = {}) => new Promise((resolve, reject) => {
+      id += 1;
+      const timer = setTimeout(() => reject(new Error(`MCP RPC timeout (${plugin} ${method})`)), 8000);
+      waiting.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  };
+  try {
+    const dispatchTools = {
+      "claude-plugin": ["claude-mcp.mjs", ["agy_new_task", "agy_send_message", "codex_new_task", "codex_send_message"]],
+      "antigravity-plugin": ["antigravity-mcp.mjs", ["claude_new_task", "claude_send_message", "codex_new_task", "codex_send_message"]],
+      "codex-plugin": ["codex-mcp.mjs", ["agy_new_task", "agy_send_message", "claude_new_task", "claude_send_message"]],
+    };
+    const rpcs = {};
+    for (const [plugin, [script, tools]] of Object.entries(dispatchTools)) {
+      const rpc = startServer(plugin, script);
+      rpcs[plugin] = rpc;
+      await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } });
+      const listed = (await rpc("tools/list")).result.tools;
+      for (const name of tools) {
+        const tool = listed.find((t) => t.name === name);
+        assert.equal(tool?.inputSchema?.properties?.model_check?.type, "boolean", `${plugin} ${name} must accept model_check`);
+      }
+    }
+    // Through the Codex server, whose schemas reject unknown arguments: false reaches the broker, the default adds the sentence.
+    const meta = { threadId: "01a3eeee-0000-7000-8000-000000000001" };
+    const off = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "只输出 JSON。", cwd: dir, model_check: false }, _meta: meta });
+    assert.ok(!off.result.isError, off.result.content?.[0]?.text);
+    assert.equal(briefs.at(-1), "只输出 JSON。");
+    const on = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "复核设计。", cwd: dir }, _meta: meta });
+    assert.ok(!on.result.isError, on.result.content?.[0]?.text);
+    assert.equal(briefs.at(-1), `复核设计。\n\n${MODEL_CHECK_INSTRUCTION}`);
+  } finally {
+    for (const child of children) { try { child.kill(); } catch {} }
+    await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

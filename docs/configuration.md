@@ -24,7 +24,8 @@ Set them in your user environment (System Properties → Environment Variables) 
 | `CODEX_HOME` (or `AGENT_BATON_CODEX_HOME`) | `~/.codex` | Codex home folder |
 | `AGENT_BATON_PROJECTS_DIR` | `~/.gemini/config/projects` | Antigravity project definitions |
 | `AGENT_BATON_BRAIN_DIR` | `~/.gemini/antigravity/brain` | Antigravity conversation logs |
-| `AGENT_BATON_MAGPIE_USAGE_PATH` | `~/.config/magpie/usage.jsonl` | Usage log of the Magpie model gateway, read for the "served model" line in reports |
+| `AGENT_BATON_MAGPIE_USAGE_PATH` | `~/.config/magpie/usage.jsonl` | Usage log of the Magpie model gateway, read for the "served model" line and the model check in reports |
+| `AGENT_BATON_MODEL_CHECK` | on | `0` (or `off`, `false`, `no`) turns the model check off: briefs no longer ask the receiver for its running model and reports leave out the check line. A per-call `model_check` wins. Read by the broker when it starts |
 | `AGENT_BATON_LARK_CLI` | `lark-cli` on `PATH` | `lark-cli` executable for Feishu notifications |
 
 ## Notifications
@@ -54,6 +55,15 @@ Settings live in `notify.json` in the state folder. Change them by asking the as
 - `minDurationSec`: only tasks that ran at least this long trigger `long_complete`.
 - `feishu.channel`: `lark-cli` sends as your Feishu bot through `lark-cli`, to `chatId` if set, otherwise to `userId` (looked up automatically when empty); `webhook` posts to `webhookUrl`.
 - Test with `bridge_notify_test`; `dry_run: true` previews without sending.
+
+## Model check
+
+Briefs sent with `agy_new_task`, `agy_send_message`, `codex_new_task`, `codex_send_message`, `claude_new_task` and `claude_send_message` end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply, unless the brief already asks for that. Each report then carries one line under its header that compares the dispatch, that self-report and the gateway's record of the turn; the README's [Model check](../README.md#model-check) section explains the line.
+
+- `model_check: false` on a single call leaves the sentence and the line out for that turn; `true` turns them on even when `AGENT_BATON_MODEL_CHECK=0`.
+- Handoffs (`agy_handoff`, `handoff_to_claude`, or a dispatch the bridge treats as a handoff), council members and messages that expect no reply (`wait_for_reply: false`, `auto_notify: false`) never get the sentence.
+- The gateway record comes from `AGENT_BATON_MAGPIE_USAGE_PATH`, matched by the conversation's session id within the turn's time window. Without the log, or when the turn has no requests in it, the line says so and the reply is delivered as usual.
+- The latest result is kept on the task (`lastModelCheck`) and returned by the status tools and the transcript readers as `modelCheck`.
 
 ## Codex speed tier
 

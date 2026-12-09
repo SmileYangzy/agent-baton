@@ -33,6 +33,7 @@ Use the `agent-baton_baton` MCP tools to send work to Claude Desktop and receive
    - Use `bridge_health` to check sidecar status, notification flags, and pending delivery queues.
 6. **Do NOT poll in a loop**:
    - Once dispatched, stop and let the user know. When Claude finishes its turn, Claude's `Stop` hook automatically sends `[Claude 任务回报] 本轮结束` back into this Antigravity conversation via `agentapi send-message --as-user`. "本轮结束" means the turn ended, not that the whole job is done: a `- 提示:` line says when Claude was still waiting on other work (a sub-session, a review, a background job).
+   - The report's second line is the model check: the bridge asks Claude to state its running model and reasoning effort in its first sentence, and compares that with your dispatch and the gateway log (`✅ 一致`, `⚠️ 不一致（…）`, `❔ 未核到网关记录`, `ℹ️ 无从比对`). On ⚠️, tell the user which model actually answered before relying on the result. Pass `model_check: false` only when the reply's first line must stay machine-readable.
    - Turns the user drives directly in a conversation never report back to the dispatching side; only turns the bridge started do. If a relay request is not confirmed within 10 minutes you receive `[Claude 新会话未确认建立]`: re-dispatch with `mode: "background"`.
 7. **Multi-turn anti-loop discipline**:
    - If you send an automated follow-up triggered solely by Claude's incoming reply (without new user input), pass `is_auto_followup: true`.
