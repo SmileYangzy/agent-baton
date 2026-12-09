@@ -1,0 +1,43 @@
+name: Bug report
+description: Something doesn't work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Logs and the ledger can contain prompts, paths and conversation ids — remove anything private before posting.
+  - type: dropdown
+    id: direction
+    attributes:
+      label: Which direction?
+      options:
+        - Claude → Antigravity
+        - Claude → Codex
+        - Antigravity → Claude
+        - Antigravity → Codex
+        - Codex → Claude
+        - Codex → Antigravity
+        - Not specific to one direction (install, broker, notifications, …)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you asked for, which tool was called, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Broker log
+      description: The relevant lines of `~/.agent-baton/broker.log`.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Agent Baton, Windows, Node.js, Claude Code, Codex, Antigravity
+      placeholder: "Agent Baton 1.0.0, Windows 11 24H2, Node 24.16, Claude Code 2.1.335, Codex 26.1201, Antigravity …"
+    validations:
+      required: true

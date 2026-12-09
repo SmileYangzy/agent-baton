@@ -1,0 +1,82 @@
+# Configuration
+
+Agent Baton works without configuration. This page lists what you can change.
+
+## Environment variables
+
+Set them in your user environment (System Properties → Environment Variables) so that every app and the broker see them. Restart the apps afterwards.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AGENT_BATON_STATE_DIR` | `~/.agent-baton` | Folder for the ledger, logs, queues, briefs and run files |
+| `AGENT_BATON_PIPE` | `\\.\pipe\LOCAL\agent-baton-v1` | Broker pipe name (mainly for tests; a non-default value makes clients start the broker directly instead of through WMI) |
+| `AGENT_BATON_ADAPTER_PIPE` | `\\.\pipe\LOCAL\agent-baton-adapter-v1` | Pipe of the Antigravity adapter |
+| `AGENT_BATON_BROKER_SCRIPT` | `broker/broker.mjs` of the installed copy | Broker entry point to start |
+| `AGENT_BATON_BROKER_LAUNCH` | `wmi` on Windows | Set to `direct` to start the broker as a plain child process |
+| `AGENT_BATON_NO_AUTOSTART` | unset | `1` stops plugins from starting the broker |
+| `AGENT_BATON_CLAUDE_EXE` | found automatically | `claude` executable used for background sessions |
+| `AGENT_BATON_CLAUDE_CONFIG_PATH` | `~/.claude.json` | Claude Code config, read for folder trust |
+| `AGENT_BATON_CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Claude Code transcripts and project memory |
+| `AGENT_BATON_CLAUDE_SESSIONS_DIR` | `~/.claude/sessions` | Claude Code's registry of live sessions |
+| `AGENT_BATON_DESKTOP_SESSIONS_DIR` | Claude Desktop's `claude-code-sessions` folders | Claude Desktop session records, used to follow tabs whose session id changed |
+| `AGENT_BATON_NO_DESKTOP_PROCESS_PROBE` | unset | `1` skips checking whether Claude Desktop is running |
+| `AGENT_BATON_CODEX_EXE` | found automatically | `codex` executable |
+| `CODEX_HOME` (or `AGENT_BATON_CODEX_HOME`) | `~/.codex` | Codex home folder |
+| `AGENT_BATON_PROJECTS_DIR` | `~/.gemini/config/projects` | Antigravity project definitions |
+| `AGENT_BATON_BRAIN_DIR` | `~/.gemini/antigravity/brain` | Antigravity conversation logs |
+| `AGENT_BATON_MAGPIE_USAGE_PATH` | `~/.config/magpie/usage.jsonl` | Usage log of the Magpie model gateway, read for the "served model" line in reports |
+| `AGENT_BATON_LARK_CLI` | `lark-cli` on `PATH` | `lark-cli` executable for Feishu notifications |
+
+## Notifications
+
+Settings live in `notify.json` in the state folder. Change them by asking the assistant (`bridge_notify_config`, the same in all three apps), or edit the file:
+
+```json
+{
+  "version": 1,
+  "toast": {
+    "enabled": true,
+    "minDurationSec": 60,
+    "events": ["error", "question", "council_done", "long_complete"]
+  },
+  "feishu": {
+    "enabled": false,
+    "channel": "lark-cli",
+    "userId": "",
+    "chatId": "",
+    "webhookUrl": "",
+    "minDurationSec": 60,
+    "events": ["error", "question", "council_done", "long_complete"]
+  }
+}
+```
+
+- `minDurationSec`: only tasks that ran at least this long trigger `long_complete`.
+- `feishu.channel`: `lark-cli` sends as your Feishu bot through `lark-cli`, to `chatId` if set, otherwise to `userId` (looked up automatically when empty); `webhook` posts to `webhookUrl`.
+- Test with `bridge_notify_test`; `dry_run: true` previews without sending.
+
+## Codex speed tier
+
+`codex_new_task` and `codex_send_message` accept `service_tier`:
+
+- `default` (used when omitted): standard speed, even when *Fast* is on in the Codex UI, which writes `service_tier = "priority"` into the shared `~/.codex/config.toml`.
+- `priority`: Codex Fast mode.
+
+A follow-up keeps the tier of the thread's previous turn. The setting applies to `codex exec` runs; threads opened through the Codex relay tab follow Codex Desktop's own setting.
+
+## State folder
+
+| Path | Contents |
+|---|---|
+| `tasks.json` | The ledger: tasks, queued replies, councils and relay jobs |
+| `config.json` | Bridge settings such as the Claude relay tab |
+| `notify.json` | Notification settings |
+| `control.key` | Token the Antigravity adapter uses to authenticate |
+| `broker.log` | Broker log |
+| `broker.pid`, `broker-path.txt` | The running broker |
+| `codex-runs/` | Output, event stream and stderr of each `codex exec` turn |
+| `briefs/` | Briefs too long for a command line |
+| `transcripts/` | Exported conversation skeletons |
+| `spool-stops/`, `spool-claude-stops/`, `spool-codex-stops/` | Stop events from Antigravity, Claude and Codex saved while the broker was unreachable; replayed when it starts |
+
+Uninstalling keeps this folder. Delete it yourself to remove all history.

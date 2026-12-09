@@ -1,0 +1,4 @@
+interface:
+  display_name: "Dispatch"
+  short_description: "Hand a task to Claude Desktop or Antigravity and get the answer back here"
+  default_prompt: "Use $baton-dispatch to ask Neon in Antigravity to review this plan and report back."

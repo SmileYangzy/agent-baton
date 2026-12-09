@@ -1,0 +1,3 @@
+# Keep LF in the repository and in checkouts; Node, PowerShell 7 and the plugin hosts all read LF.
+* text=auto eol=lf
+*.png binary

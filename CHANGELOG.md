@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Agent Baton. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
+
+## [1.0.0] - 2026-12-09
+
+First public release.
+
+### Added
+- **Six directions.** Claude Desktop, Antigravity and Codex can each start tasks in the other two, send follow-ups, check status and read the other side's conversation.
+- **Answers delivered back automatically.** Stop hooks in all three apps return the final answer to the conversation that asked.
+  - Replies for sleeping or closed Claude tabs wait in a queue and are delivered when the tab wakes up.
+  - Replies follow a tab whose CLI session id changes.
+  - Replies stuck for 48 hours are flagged.
+  - `bridge_pending_replies` lists replies that are still waiting and claims them into the current tab.
+- **Native conversations.**
+  - Antigravity tasks open as normal sidebar conversations.
+  - Codex tasks run as resumable `codex exec` threads, or as native Codex Desktop threads through the Codex relay tab (`$baton-relay`).
+  - Claude tasks run as background sessions, or as sidebar sessions through a Claude relay tab (`bridge_relay_tab`).
+- **Built-in browser and Computer Use.** Tasks that need them always go to Codex Desktop and are never downgraded to the CLI. `bridge_mark_waiting_for_user` pauses at login walls and CAPTCHAs.
+- **Blind review councils** across model families, with one combined report.
+- **Main-controller handoff** between apps (`agy_handoff`, `handoff_to_claude`, `rebind_tasks`). Handoff briefs carry the previous lead's raw log, an exported conversation skeleton and a checklist.
+- **Transcript tools.** Read, page, search and export Antigravity conversations; read Claude sessions and Codex threads.
+- **Served-model reporting.** Each report states the model and reasoning effort that actually answered the turn, taken from the Magpie gateway's usage log.
+- **Codex speed tier.** `codex exec` runs use the standard tier unless `service_tier: "priority"` is requested.
+- **Shared project memory, notifications and cleanup.** `read_project_memory`; Windows toast and Feishu notifications; one cleanup view across all apps.
+- **A standalone broker.** It runs on a per-user named pipe, starts through WMI and gives every child process a clean environment. A maintenance pass runs every minute.
+- **Installer, uninstaller and tests.** 42 tests, run in CI on Windows with Node 20, 22 and 24.
+
+[1.0.0]: https://github.com/SmileYangzy/agent-baton/releases/tag/v1.0.0

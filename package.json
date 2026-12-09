@@ -1,0 +1,39 @@
+{
+  "name": "agent-baton",
+  "version": "1.0.0",
+  "description": "Let Claude Desktop, Antigravity and Codex hand tasks to each other and deliver the answers back automatically.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "SmileYangzy",
+  "homepage": "https://github.com/SmileYangzy/agent-baton#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SmileYangzy/agent-baton.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SmileYangzy/agent-baton/issues"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "gemini",
+    "mcp",
+    "multi-agent",
+    "ai-agents",
+    "windows"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "win32"
+  ],
+  "scripts": {
+    "test": "node --test tests/bridge.test.mjs",
+    "install-bridge": "pwsh -NoProfile -File ./install.ps1",
+    "uninstall-bridge": "pwsh -NoProfile -File ./uninstall.ps1"
+  }
+}

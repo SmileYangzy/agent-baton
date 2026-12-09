@@ -1,0 +1,83 @@
+# Tool reference
+
+Every MCP tool Agent Baton adds to each app. Assistants pick these up from the bundled skills, so you rarely need the names; they help when you want to ask for something specific. Parameters are documented in each tool's schema, which the assistant sees.
+
+## In Claude Desktop (`claude-plugin`)
+
+### Antigravity
+
+| Tool | What it does |
+|---|---|
+| `agy_new_task` | Start a new Antigravity conversation with a brief (default model `gemini-4-neon-xhigh`); the answer comes back to this tab |
+| `agy_send_message` | Send a follow-up into an existing Antigravity conversation |
+| `agy_task_status` | Status, requested and observed model, queued replies and the latest answer of a dispatched conversation |
+| `agy_list_tasks` | Tasks dispatched through the bridge |
+| `agy_list_projects` | Antigravity projects and their folders; also checks that the adapter is connected |
+| `agy_list_conversations` | All Antigravity conversations, for review before cleaning up |
+| `agy_read_transcript` | Clean user and assistant turns of a conversation; page by step or filter by role |
+| `agy_export_skeleton` | Export a whole conversation as Markdown: every user message verbatim plus the assistant's prose |
+| `agy_search_transcript` | Full-text search of a conversation's raw log, including tool output and thinking |
+| `agy_archive_task` / `agy_delete_task` | Archive (hide, keep history) or permanently delete conversations; only on the user's request |
+| `agy_bind_reverse_task` | Bind a newly created Claude session to a pending desktop-relay request |
+
+### Codex
+
+| Tool | What it does |
+|---|---|
+| `codex_new_task` | Start a Codex task: a persistent `codex exec` thread, or a Codex Desktop thread through the relay tab when the task needs the built-in browser, Chrome or Computer Use |
+| `codex_send_message` | Follow up on an existing Codex thread |
+| `codex_task_status` | Status of a Codex task, including the model and effort that actually served it |
+| `codex_read_thread` | Clean recent turns of any local Codex thread |
+
+### Coordination
+
+| Tool | What it does |
+|---|---|
+| `council_start` / `council_status` | Start and follow a blind review council across model families |
+| `agy_handoff` | Hand the main-controller role to a new Antigravity conversation |
+| `rebind_tasks` | Move tasks in progress and queued replies to another Claude tab or Antigravity conversation |
+| `bridge_pending_replies` | List replies waiting for a Claude tab; `claim: true` takes them into this tab |
+| `bridge_relay_tab` | Make this tab the Claude relay tab (`set`, `clear`, `status`) |
+| `read_project_memory` | Read a project's `HANDOFF_NOW.md`, `HANDOFF.md` and Claude `MEMORY.md` |
+| `bridge_notify_config` / `bridge_notify_test` | Configure and test Windows toast and Feishu notifications |
+| `bridge_hygiene_overview` / `bridge_hygiene_cleanup` | Review and clean up conversations and ledger entries across all apps |
+
+## In Antigravity (`antigravity-plugin`)
+
+| Tool | What it does |
+|---|---|
+| `claude_new_task` | Start a new Claude session (through the Claude relay tab, or as a background session); the answer comes back to this conversation |
+| `claude_send_message` | Message an existing Claude session |
+| `claude_task_status` | Status of a Claude task or desktop relay |
+| `claude_list_sessions` | Live Claude Desktop and background sessions |
+| `claude_read_session` | Clean recent turns of a Claude session |
+| `handoff_to_claude` | Hand the main-controller role back to a new Claude session |
+| `codex_new_task`, `codex_send_message`, `codex_task_status`, `codex_read_thread` | Same as in Claude |
+| `get_origin_task` | Whether this conversation was started by Claude, and by which session |
+| `reply_to_claude` | Send a question or progress note to the Claude session that started this task |
+| `council_start` / `council_status` | Blind review councils |
+| `rebind_tasks` | Move tasks in progress and queued replies to another controller |
+| `read_project_memory` | Shared project memory |
+| `bridge_health` | Broker, adapter and queue status |
+| `bridge_notify_config` / `bridge_notify_test` | Notifications |
+| `bridge_hygiene_overview` / `bridge_hygiene_cleanup` | Cross-app cleanup |
+
+## In Codex (`codex-plugin`)
+
+| Tool | What it does |
+|---|---|
+| `agy_new_task`, `agy_send_message`, `agy_task_status`, `agy_list_projects`, `agy_list_conversations` | Work with Antigravity, as in Claude |
+| `agy_read_transcript`, `agy_export_skeleton`, `agy_search_transcript` | Read Antigravity conversations |
+| `agy_archive_task` / `agy_delete_task` | Archive or delete Antigravity conversations |
+| `claude_new_task`, `claude_send_message`, `claude_task_status`, `claude_list_sessions`, `claude_read_session` | Work with Claude, as in Antigravity |
+| `handoff_to_claude` | Hand a task or the main-controller role to a new Claude session |
+| `council_start` / `council_status` | Blind review councils |
+| `read_project_memory` | Shared project memory |
+| `bridge_mark_waiting_for_user` | Pause a task at a login wall, 2FA or CAPTCHA and alert the user |
+| `bridge_peek_pending` / `bridge_ack_pending` | Collect replies for this thread that arrived while the relay tab was offline |
+| `bridge_receive` / `bridge_ack_relay` | Used by the relay tab (`$baton-relay`) to take jobs and confirm them |
+| `bridge_health` | Broker, adapter and relay status |
+| `bridge_notify_config` / `bridge_notify_test` | Notifications |
+| `bridge_hygiene_overview` / `bridge_hygiene_cleanup` | Cross-app cleanup |
+
+The Codex tools pick up the current thread id automatically from each call, so you never pass it yourself.

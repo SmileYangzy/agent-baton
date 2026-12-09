@@ -1,0 +1,35 @@
+---
+name: codex-dispatch
+description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in browser IAB, Chrome, Computer Use, or human takeover) or persistent Codex threads, read Codex thread history, and access shared project memory.
+---
+
+# Dispatching to Codex via Agent Baton
+
+在 Claude 桌面端（当前会话 `${CLAUDE_SESSION_ID}`）下，可通过 `baton` MCP 直接调用 Codex（即便 Antigravity 桌面端关闭也完全可用）：
+
+## 1. 按能力自动路由（`codex_new_task`）
+
+- **需要 Codex 桌面端独有能力**（内置浏览器 `IAB`、本机 `Chrome`、桌面 `Computer Use` 或中途需要人工接管登录/验证码）：
+  - 必须显式传 `requires`，例如：
+    ```json
+    {
+      "prompt": "用内置浏览器打开 xxx 检查渲染状态并截图到 E:\\...\\out.png",
+      "cwd": "E:\\Research\\...",
+      "requires": ["iab"],
+      "claude_session_id": "${CLAUDE_SESSION_ID}"
+    }
+    ```
+  - 含 `requires`（`"iab" | "chrome" | "desktop_control" | "human_takeover"`）或 `mode: "desktop_relay"` 时，Broker **严格走 Codex 桌面端 Relay**，**绝不偷偷降级到 `codex exec`**（因为外部 `codex exec` 无 Electron 浏览器宿主权限）。
+  - 若返回 `status: "waiting_for_desktop"`，提示用户在 Codex 桌面端开一个聊天标签页、在底部聊天框输入 `$baton-relay` 即可自动接单并在完成后通过 Stop hook 回报本会话。
+  - 若 Codex 执行中调用了 `bridge_mark_waiting_for_user`（需要人工登录/2FA/验证码），本会话会收到暂停提示，等用户处理完后 Codex 会继续执行并在最终结束时自动回传结果。
+
+- **纯代码 / 文本 / 持久化线程任务**（无需内置浏览器）：
+  - 直接调用 `codex_new_task({ prompt, cwd, model: "pro-200/gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`，自动启动持久化 `codex exec --json` 创建可追问的真实 Codex 线程，完成后自动回报。
+  - 速度档默认是标准档（`service_tier: "default"`），即使用户在 VS Code / 桌面端 Codex 里开了 Fast 也不会跟着走；只有用户明确要 Fast 时才传 `service_tier: "priority"`。档位只对 exec 生效，desktop_relay 与 queue 由 Codex 桌面端自己的设置决定。
+
+## 2. 追问、查状态与读历史
+
+- 追问已有线程：`codex_send_message({ codex_thread_id, prompt, claude_session_id: "${CLAUDE_SESSION_ID}" })`
+- 查状态 / 查 Relay 在线：`codex_task_status({ codex_thread_id })`（含最近一轮与全线程的实际服务模型和推理等级，按会话读自 Magpie 网关 `usage.jsonl`；完成回报里也有“实际服务”一行，同一线程第 N 轮的回报标题带轮次）
+- 读干净对话记录（自动剔除 AGENTS.md 模板噪声）：`codex_read_thread({ codex_thread_id, tail_turns: 6 })`
+- 读跨端共享项目记忆：`read_project_memory({ cwd })`

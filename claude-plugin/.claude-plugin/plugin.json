@@ -1,0 +1,13 @@
+{
+  "name": "agent-baton",
+  "version": "1.0.0",
+  "description": "Agent Baton for Claude Desktop: dispatch tasks to Antigravity and Codex, get their answers back in this tab, run blind review councils and hand off the main-controller role.",
+  "author": {
+    "name": "SmileYangzy",
+    "url": "https://github.com/SmileYangzy"
+  },
+  "homepage": "https://github.com/SmileYangzy/agent-baton",
+  "repository": "https://github.com/SmileYangzy/agent-baton",
+  "license": "MIT",
+  "keywords": ["agent-baton", "antigravity", "codex", "multi-agent", "mcp", "bridge"]
+}

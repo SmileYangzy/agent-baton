@@ -1,0 +1,6 @@
+{
+  "name": "agent-baton",
+  "displayName": "Agent Baton",
+  "version": "1.0.0",
+  "description": "Agent Baton for Antigravity: a lightweight adapter, MCP server and Stop hook that let this app dispatch tasks to Claude Desktop and Codex and get their answers back here."
+}

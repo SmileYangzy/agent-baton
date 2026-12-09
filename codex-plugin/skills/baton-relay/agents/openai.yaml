@@ -1,0 +1,4 @@
+interface:
+  display_name: "Relay Tab"
+  short_description: "Keep this tab open so Claude and Antigravity can open native Codex threads"
+  default_prompt: "$baton-relay"

@@ -1,0 +1,40 @@
+---
+name: baton-dispatch
+description: Dispatch tasks from Codex to Claude Desktop (Opus/Sonnet) or Antigravity Desktop (Gemini 4 Neon), run back-to-back multi-family Councils, read shared project memory, and handle human-in-the-loop takeover cleanly.
+---
+
+# Agent Baton for Codex (`baton` MCP)
+
+你已接入 **Agent Baton**（独立常驻 Broker），可直接从 Codex 与 **Claude 桌面端** 和 **Antigravity 桌面端** 双向协作；即使 Antigravity 桌面端未打开，Codex ↔ Claude 依然全链路可用。
+
+## 1. 派活到 Claude 桌面端或 Antigravity 桌面端
+
+- **派给 Claude**：
+  - 查看在线会话：`claude_list_sessions()`
+  - 新建会话：`claude_new_task({ prompt, cwd, title, model, mode: "auto", attachments })`（`auto` 优先在已打开的 Claude 桌面端新建原生标签，无桌面端时回落 `claude --bg`）
+  - 给已有会话追问：`claude_send_message({ claude_session_id, prompt, attachments })`
+  - 查记录：`claude_read_session({ claude_session_id, tail_turns })`
+- **派给 Antigravity (Neon)**：
+  - 查看项目：`agy_list_projects()`
+  - 新建会话：`agy_new_task({ prompt, cwd, title, project, model: "gemini-4-neon-xhigh", attachments })`
+  - 追问：`agy_send_message({ conversation_id, prompt, attachments })`
+  - 查记录：`agy_read_transcript({ conversation_id, tail_turns })`；按 step 翻页加 `from_step` / `to_step` / `roles`
+  - 接手 Neon 主控时：`agy_export_skeleton({ conversation_id })` 导出整段对话骨架（用户输入全文 + 主控回复正文）从头读完；查工具输出等细节用 `agy_search_transcript({ conversation_id, query })`
+- **背靠背多家族评审**：
+  - `council_start({ topic, prompt, cwd, attachments })` 默认并行派发 **Claude Opus + Antigravity Neon**，隔离运行、汇总落盘并一次回报。
+
+> `codex_thread_id` 会自动从 Codex MCP `_meta.threadId` 识别，无需手动填写。如果目标端完成时 Codex 桌面 Relay 未在线，用 `bridge_peek_pending()` + `bridge_ack_pending({ reply_ids })` 拉取回报。
+
+## 2. 读取跨端共享项目记忆
+
+接手已有项目时，先调用 `read_project_memory({ cwd })` 一次性读取该项目的 `HANDOFF_NOW.md`、`HANDOFF.md` 与对应 Claude `MEMORY.md` 索引。
+
+## 3. 执行外部派来的 IAB / Chrome / Computer Use 任务时的人工接管
+
+如果本线程是由 Claude 或 Antigravity 经 Agent Baton 派来执行浏览器/桌面控制任务的：
+1. 遇到 **登录墙、2FA、CAPTCHA、付款或人工决策** 时，**先调用**：
+   ```
+   bridge_mark_waiting_for_user({ reason: "login_required", message: "请在内置浏览器完成登录后告诉我继续" })
+   ```
+2. 然后正常停下来等用户操作。该工具会自动发 Windows Toast + 飞书提醒，并**屏蔽本次中途暂停的 Stop 回传**，不会误报“已完成”。
+3. 用户处理完让你继续后，正常完成任务并结束回合，Stop hook 会自动把最终结果发回 Claude / Antigravity。

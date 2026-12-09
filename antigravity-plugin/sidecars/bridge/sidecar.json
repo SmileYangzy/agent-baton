@@ -1,0 +1,9 @@
+{
+  "display_name": "Agent Baton",
+  "description": "Agent Baton adapter: lets Claude Desktop and Codex start and continue Antigravity conversations through the local agent API and receive their answers.",
+  "command": "node",
+  "args": [
+    "sidecar.mjs"
+  ],
+  "restart_policy": "always"
+}

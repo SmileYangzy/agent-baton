@@ -1,0 +1,20 @@
+{
+  "name": "agent-baton",
+  "interface": {
+    "displayName": "Agent Baton (local)"
+  },
+  "plugins": [
+    {
+      "name": "agent-baton",
+      "source": {
+        "source": "local",
+        "path": "./codex-plugin"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

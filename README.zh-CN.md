@@ -1,0 +1,304 @@
+<div align="center">
+
+<img src="assets/logo.png" width="120" alt="Agent Baton 图标" />
+
+# Agent Baton
+
+**让 Claude、Codex 和 Antigravity 互相派活，结果自动送回发起的对话。**
+
+[![Tests](https://github.com/SmileYangzy/agent-baton/actions/workflows/test.yml/badge.svg)](https://github.com/SmileYangzy/agent-baton/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)
+![Node.js 20+](https://img.shields.io/badge/node-%E2%89%A520-339933?logo=node.js&logoColor=white)
+![Zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+
+[English](README.md) · **简体中文**
+
+</div>
+
+Agent Baton 把三个原本互不相通的 AI 桌面应用连起来：**Claude Desktop**（Claude Code）、**Google Antigravity** 和 **OpenAI Codex**（桌面端与 CLI）。在其中任意一端，都可以给另一端新建任务、发送追问、读取对话记录；对方结束后，最终答复会自动送回发起任务的那个对话。不用在窗口之间复制提示词，也不用隔几分钟切过去看对方是否完成。
+
+全部在本机运行：一个小型 Broker 进程监听当前用户的命名管道，三端各通过自己的插件与它通信。没有 npm 依赖，不收集任何遥测数据。
+
+名字取自接力棒（baton）：把活交给另一个智能体，做完再交回来。
+
+> **在 Claude 里说：**「让 Antigravity 里的 Gemini 审一下 `docs/design.md`，再让 Codex 检查最近一次提交，两边不要看到对方的意见。」
+>
+> 两个任务分别在各自的应用里开成正常的侧边栏对话。两边都结束后，一份合并的报告回到这个 Claude 标签页。
+
+## 目录
+
+- [为什么需要它](#为什么需要它)
+- [功能](#功能)
+- [工作原理](#工作原理)
+- [环境要求](#环境要求)
+- [安装](#安装)
+- [使用](#使用)
+- [开出侧边栏对话](#开出侧边栏对话)
+- [配置](#配置)
+- [安全与隐私](#安全与隐私)
+- [故障排查](#故障排查)
+- [已知限制](#已知限制)
+- [开发](#开发)
+- [参与贡献](#参与贡献) · [许可证](#许可证)
+
+## 为什么需要它
+
+同时使用多个 AI 编程助手时，常见的情况有：
+
+- 请另一个模型独立复核一遍，因为不同家族的模型容易发现不同的问题；
+- 一个应用的额度用完，换到另一个应用继续，却要把上下文重新讲一遍；
+- 把提示词粘到另一个窗口，然后反复切回去看它做完没有。
+
+Agent Baton 把这些都变成一次工具调用：当前对话里的助手负责派活，另一端在自己的原生对话里完成，答复自动回到原处。
+
+## 功能
+
+| | |
+|---|---|
+| **六个方向** | Claude ⇄ Antigravity ⇄ Codex。每一端都能给另外两端新建任务、追问、查看状态、读取对话记录。 |
+| **答复自动送回** | 三端的 Stop hook 会把最终答复送进发起任务的那个对话。标签页休眠或关闭时，答复先排队，标签页回来后补投；超过 48 小时仍未送达的会提醒。 |
+| **原生对话** | 派给 Antigravity 的任务直接开成侧边栏对话。Claude 和 Codex 通过[中转标签](#开出侧边栏对话)开出侧边栏会话；没有中转标签时，以后台会话或 `codex exec` 线程运行，同样可以追问。 |
+| **背靠背评审团** | 把同一个问题并行发给两到三个模型家族。成员之间互相看不到草稿，全部完成后合并成一份报告。 |
+| **主控交接** | 一次调用把主控角色交给另一端。新主控会拿到交接文件、最近几轮对话、上一任的原始日志和整段对话的骨架，进行中的任务也会转给它。 |
+| **内置浏览器与 Computer Use** | 需要 Codex Desktop 内置浏览器、Chrome 或 Computer Use 的任务只派给 Codex Desktop，不会悄悄降级成 CLI。 |
+| **核实实际服务的模型** | 配合 [Magpie](#配置) 网关时，每份报告都写明这一轮实际是哪个模型、哪个推理等级在回答。 |
+| **共享项目记忆** | 任意一端都能读取项目的 `HANDOFF*.md` 和 Claude 的 `MEMORY.md`。 |
+| **通知** | 长任务完成、对方提问或出错时，发送 Windows 通知和飞书消息。可选。 |
+| **统一清理** | 在一个列表里查看并归档三端已结束的对话。 |
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    subgraph C["Claude Desktop"]
+        CP["claude-plugin<br/>MCP server · hooks"]
+    end
+    subgraph A["Antigravity Desktop"]
+        AP["antigravity-plugin<br/>adapter · MCP server · Stop hook"]
+    end
+    subgraph X["Codex Desktop / CLI"]
+        XP["codex-plugin<br/>MCP server · Stop hook · relay skill"]
+    end
+    B(["Broker<br/>命名管道 · 任务台账 · 回报队列"])
+    CP <--> B
+    AP <--> B
+    XP <--> B
+```
+
+- **Broker**（`broker/`）：独立运行的 Node.js 进程，持有命名管道 `\\.\pipe\LOCAL\agent-baton-v1`、任务台账（`~/.agent-baton/tasks.json`）和未送达的回报队列。安装脚本会启动它；它没在运行时，任意一端的插件都会重新拉起。它经 WMI 启动，所以关掉拉起它的那个应用也不会跟着退出。
+- **插件**：每一端都有一个 MCP server（助手调用的工具）和一个 Stop hook（在一轮结束时通知 Broker）。Antigravity 的插件还在 Antigravity 内部运行一个轻量适配器，因为 Antigravity 的对话要通过它的本地 agent API 创建。
+- **送达方式**：送到 Claude 走 Claude Code 的本地会话通道，送到 Antigravity 走它的 agent API，送到 Codex 走 [Codex 中转标签](#开出侧边栏对话)（或由线程自己调用 `bridge_peek_pending` 查收）。
+
+从 Claude 派活给 Antigravity 再收到答复的完整过程：
+
+```mermaid
+sequenceDiagram
+    participant You as 用户
+    participant Claude as Claude 标签页
+    participant Broker
+    participant Agy as Antigravity
+    You->>Claude: 「让 Gemini 审一下方案」
+    Claude->>Broker: agy_new_task
+    Broker->>Agy: 新建对话并发送任务书
+    Note over Agy: 在自己的侧边栏对话里工作
+    Agy-->>Broker: Stop hook：本轮结束
+    Broker-->>Claude: 带最终答复的回报
+    Claude->>You: 总结
+```
+
+## 环境要求
+
+- **Windows 10 或 11**。安装脚本、Broker 启动方式和系统通知都依赖 Windows。
+- **Node.js 20 及以上**，并在 `PATH` 中（开发环境为 Node 24）。
+- **PowerShell 7**（`pwsh`），用于运行安装脚本。
+- **三个应用中至少两个**：
+  - Claude Desktop（含 Claude Code，已在 Claude Code 2.1.335 上测试）；
+  - Google Antigravity Desktop，需支持插件和 sidecar；
+  - OpenAI Codex Desktop 或 Codex CLI（已在 26.1201 上测试）。
+
+Antigravity 关闭时，Claude ⇄ Codex 照常可用；派给 Antigravity 的任务需要 Antigravity Desktop 处于打开状态。
+
+## 安装
+
+```powershell
+git clone https://github.com/SmileYangzy/agent-baton.git
+cd agent-baton
+pwsh -File .\install.ps1
+```
+
+安装脚本依次完成：
+
+1. 把 `shared/` 复制到三个插件目录；
+2. 把 Antigravity 插件装到 `~/.gemini/config/plugins/agent-baton`，Antigravity 会在几秒内热加载；
+3. 启动 Broker 并确认它能响应；
+4. 用官方 `claude plugin` 命令安装 Claude Code 插件；
+5. 用 `codex plugin` 安装 Codex 插件，并在 `~/.codex/hooks.json` 中加入 Agent Baton 的 Stop hook，不改动该文件里的其他内容。
+
+用 `-SkipAntigravity`、`-SkipClaude` 或 `-SkipCodex` 可以跳过某一端。仍有桥接任务在运行时，安装脚本不会重启 Broker；等任务结束，或加 `-ForceRestart` 强制重启。
+
+安装完成后：
+
+- **Claude Desktop**：新开一个标签页（或运行 `/reload-plugins`）加载新工具。
+- **Codex Desktop**：在首次提示时信任 `codex-stop.mjs` 这个 hook。
+- **Antigravity**：无需操作。
+
+要确认连接正常，可以让任意一端的助手「检查一下 Agent Baton 的状态」。
+
+升级时先 `git pull`，再运行 `install.ps1`。克隆下来的目录不要移动：Claude Desktop 直接从其中的 `claude-plugin/` 运行插件，Broker 和 Codex 的 Stop hook 也从这个目录运行。卸载时运行 `pwsh -File .\uninstall.ps1`，`~/.agent-baton` 中的历史记录会保留。
+
+## 使用
+
+一般不需要直接写工具名，用自然语言提出要求即可。每个插件都附带技能说明，助手会据此判断何时调用哪个工具：Claude 里是 `/agy-dispatch`、`/codex-dispatch`、`/council-dispatch`；Antigravity 里是 `/claude-dispatch`、`/codex-dispatch`、`/council-dispatch`；Codex 里是 `$baton-dispatch` 和 `$baton-relay`。
+
+| 发起端 ↓ · 目标端 → | Claude | Antigravity | Codex |
+|---|---|---|---|
+| **Claude** | — | `agy_new_task`、`agy_send_message` | `codex_new_task`、`codex_send_message` |
+| **Antigravity** | `claude_new_task`、`claude_send_message` | — | `codex_new_task`、`codex_send_message` |
+| **Codex** | `claude_new_task`、`claude_send_message` | `agy_new_task`、`agy_send_message` | — |
+
+可以这样说：
+
+```text
+让 Antigravity 里的 Gemini 审一下 docs/design.md，审完回报。
+让 Codex 修好 D:\Work\MyApp 里失败的测试，再告诉我它改了什么。
+在 D:\Work\MyApp 新开一个 Claude 会话，给 parser.ts 写单元测试。
+就这个方案开一次背靠背评审，Gemini 和 Codex 各审一份。
+我的额度快用完了，把主控交给 Antigravity。
+还有哪些 Agent Baton 回报没送到我这里？
+```
+
+答复以一条新消息的形式出现在发起任务的对话里：
+
+```text
+[Codex 任务回报] 本轮结束
+- 标题: 修复 parser 测试失败
+- 请求模型: gpt-… (high)
+- 实际服务: gpt-… / high（本轮 12 次请求全部如此）
+### Codex 最终回复
+测试失败的原因是……
+```
+
+全部工具见 [docs/tools.md](docs/tools.md)。
+
+### 标签页休眠或关闭时的回报
+
+Claude Desktop 会让空闲的标签页休眠。发给休眠标签页的回报先在 Broker 中排队，标签页醒来后大约一分钟内送达。标签页已归档或不会再打开时，可以在任意一个 Claude 标签页里查看排队中的回报（`bridge_pending_replies`），并认领到当前标签页。超过 48 小时仍未送达的回报会触发通知。
+
+### 背靠背评审团
+
+三端都可以用 `council_start` 把同一个问题同时发给多个成员，每个成员在各自隔离的对话里作答。所有成员都答完后，一份合并报告送回发起的对话，同时保存到磁盘。
+
+### 主控交接
+
+`agy_handoff`（Claude → Antigravity）和 `handoff_to_claude`（Antigravity 或 Codex → Claude）会新开一个主控对话，新主控直接与用户对话，不再向发起方回报。任务书里附带 `HANDOFF_NOW.md`、最近几轮对话、上一任的原始日志、整段对话的骨架和一份两项的交接清单；进行中的任务会转给新主控。
+
+## 开出侧边栏对话
+
+| 目标端 | 有中转标签时 | 没有中转标签时 |
+|---|---|---|
+| **Antigravity** | 原生的侧边栏对话（不需要中转标签） | — |
+| **Codex** | Codex Desktop 原生线程 | 可以追问的持久 `codex exec` 线程，记录在 Codex CLI 历史里，不出现在桌面端侧边栏 |
+| **Claude** | 原生侧边栏会话，点一次即可启动 | 后台会话（`claude --bg`），可以导入侧边栏，导入后回报照常送达 |
+
+Claude Desktop 和 Codex Desktop 都不允许外部程序直接开出侧边栏对话，但应用内部的标签页可以。因此 Agent Baton 在这两个应用里各使用一个常开的标签页作为中转。
+
+**Codex 中转标签**：在 Codex Desktop 新开一个聊天标签页，在底部输入框输入 `$baton-relay` 并发送，然后保持这个标签页打开。它会等待任务，并为每个任务开出一个原生线程。需要内置浏览器、Chrome 或 Computer Use 的任务（`requires: ["iab" | "chrome" | "desktop_control" | "human_takeover"]`）只会派到这里；中转标签不在线时，这类任务在队列中等待，不会退回到 CLI。中转标签还负责把回报推送给在别处发起任务的 Codex 线程。
+
+**Claude 中转标签**：在一个专门留作中转的 Claude 标签页里说「把这个标签页设为 Agent Baton 中转标签」（即调用 `bridge_relay_tab`，`action: "set"`）。只要它开着，新的 Claude 任务都会经它创建。Claude Desktop 不允许标签页在由其他程序触发的那一轮里直接新建会话，所以中转标签会把新会话显示成一张**提议卡片，点一下即可启动**；会话启动后会自己绑定任务，结束时回报。10 分钟内没有人启动时，发起方会收到提示，可以改用后台模式重新派发。
+
+## 配置
+
+大多数情况下不需要任何配置。最常改的几项：
+
+| 变量 | 作用 |
+|---|---|
+| `AGENT_BATON_STATE_DIR` | 台账、日志和队列所在目录（默认 `~/.agent-baton`） |
+| `AGENT_BATON_CLAUDE_EXE`、`AGENT_BATON_CODEX_EXE` | 指定使用的 `claude` 或 `codex` 可执行文件 |
+| `CODEX_HOME` | Codex 主目录（默认 `~/.codex`） |
+| `AGENT_BATON_MAGPIE_USAGE_PATH` | Magpie 模型网关的用量日志，用于「实际服务」一行（默认 `~/.config/magpie/usage.jsonl`）；文件不存在时不显示这一行 |
+| `AGENT_BATON_LARK_CLI` | 飞书通知使用的 `lark-cli` 路径 |
+| `AGENT_BATON_NO_AUTOSTART=1` | 禁止插件自动拉起 Broker |
+
+全部环境变量、通知设置和状态目录中的文件说明见 [docs/configuration.md](docs/configuration.md)。
+
+**Codex 速度档**：Codex Desktop、VS Code 插件和 Codex CLI 共用 `~/.codex/config.toml`，在界面里打开 Fast 会写入 `service_tier = "priority"`。Agent Baton 用 `codex exec` 运行的任务会显式使用标准档，除非明确要求 `service_tier: "priority"`。经 Codex 中转标签开出的线程沿用 Codex Desktop 自己的设置。
+
+## 安全与隐私
+
+- **只在本机通信**：Broker 只监听当前 Windows 会话本地命名空间中的命名管道，不开放任何网络端口。Antigravity 适配器使用一个随机生成的 32 字节令牌认证，令牌保存在状态目录中。
+- **没有遥测**：唯一的对外流量是自行开启的飞书通知。
+- **子进程环境干净**：Broker 启动的程序（`claude --bg`、`codex exec`）使用正常的用户环境，不继承恰好拉起 Broker 的那个应用的会话变量和凭据。
+- **沿用各应用自身的权限**：派出的任务在目标应用的权限设置和沙箱下运行。派活前请像检查自己输入的内容一样检查任务书。
+
+安全问题的报告方式见 [SECURITY.md](SECURITY.md)。
+
+## 故障排查
+
+<details>
+<summary><b>回报一直没有送到</b></summary>
+
+目标标签页多半处于休眠或已关闭。在任意一个 Claude 标签页里查看排队中的 Agent Baton 回报（`bridge_pending_replies`）。休眠的标签页醒来后会自动收到；已经不在的标签页，可以把回报认领到当前标签页。Broker 日志位于 `~/.agent-baton/broker.log`。
+</details>
+
+<details>
+<summary><b>安装脚本拒绝重启 Broker</b></summary>
+
+还有桥接任务在运行。等任务结束，或运行 `install.ps1 -ForceRestart`；正在运行的任务随后会回报出错。
+</details>
+
+<details>
+<summary><b>安装时出现 <code>failed to remove existing plugin cache entry … (os error 32)</code></b></summary>
+
+Codex Desktop 正在使用该插件。安装脚本会就地更新已加载的副本；重启 Codex Desktop 后才会显示新的版本号。
+</details>
+
+<details>
+<summary><b>新的 Claude 会话没有出现在侧边栏</b></summary>
+
+没有打开的 Claude 中转标签时，Claude 任务以后台会话运行，可以在侧边栏导入，导入后回报照常送达。有中转标签时，到那个标签页里找到提议卡片并点击。
+</details>
+
+<details>
+<summary><b>Codex 任务跑在 Fast 档</b></summary>
+
+只有经 Codex 中转标签开出的线程沿用 Codex Desktop 的 Fast 设置。`codex exec` 任务默认使用标准档，除非明确要求 priority。
+</details>
+
+## 已知限制
+
+- **目前只支持 Windows**。管道协议本身可以移植，但安装脚本、WMI 启动方式和系统通知不能。
+- **回报标题和部分工具提示是中文**。欢迎提交翻译。
+- **开出 Claude 侧边栏会话需要点一次**中转标签里的提议卡片，这是 Claude Desktop 的限制。
+- **Antigravity 一端依赖它的本地插件、sidecar 和 agent API**，这些接口可能随 Antigravity 版本变化。
+
+## 开发
+
+```powershell
+npm test          # 等同于 node --test tests/bridge.test.mjs
+```
+
+测试套件共 42 项，用模拟的应用客户端和临时状态目录驱动 Broker。
+
+```text
+broker/              Broker 进程，以及实现全部操作的 controller
+shared/              各部分共用的代码，install.ps1 会把它复制到每个插件
+claude-plugin/       Claude Code 插件：MCP server、hooks、技能
+codex-plugin/        Codex 插件：MCP server、Stop hook、技能（含中转技能）
+antigravity-plugin/  Antigravity 插件：适配器 sidecar、MCP server、Stop hook、技能
+tests/               node:test 测试
+install.ps1          安装与升级
+uninstall.ps1        卸载（保留历史记录）
+```
+
+共用代码请改 `shared/` 里的版本，不要改插件目录里的副本；在应用里试用改动前先运行 `install.ps1`。
+
+## 参与贡献
+
+欢迎提交问题报告、想法和 Pull Request，开始前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。各版本的变化见[更新日志](CHANGELOG.md)。
+
+## 许可证
+
+[MIT](LICENSE) © SmileYangzy
+
+Claude、Codex 和 Antigravity 分别是 Anthropic、OpenAI 和 Google 的产品及商标。项目图标中使用它们的标志，仅用于表明 Agent Baton 连接的是哪三个应用。Agent Baton 是独立项目，与上述公司没有关联，也未获得其认可。

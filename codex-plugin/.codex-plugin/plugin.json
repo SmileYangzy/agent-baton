@@ -1,0 +1,42 @@
+{
+  "name": "agent-baton",
+  "version": "1.0.0",
+  "description": "Agent Baton for Codex: dispatch tasks to Claude Desktop and Antigravity, get their answers back in this thread, and act as the relay tab that opens native Codex Desktop threads for them.",
+  "author": {
+    "name": "SmileYangzy",
+    "url": "https://github.com/SmileYangzy"
+  },
+  "homepage": "https://github.com/SmileYangzy/agent-baton",
+  "repository": "https://github.com/SmileYangzy/agent-baton",
+  "license": "MIT",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "keywords": [
+    "agent-baton",
+    "claude",
+    "antigravity",
+    "multi-agent",
+    "council",
+    "relay"
+  ],
+  "interface": {
+    "displayName": "Agent Baton",
+    "shortDescription": "Hand tasks between Codex, Claude Desktop and Antigravity",
+    "longDescription": "Start tasks in Claude Desktop or Antigravity from Codex and get their answers back in the same thread. Run blind multi-model review councils, read shared project memory, and keep a relay tab open so the other apps can open native Codex Desktop threads (with the built-in browser and Computer Use).",
+    "developerName": "SmileYangzy",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/SmileYangzy/agent-baton",
+    "defaultPrompt": [
+      "Ask Neon in Antigravity to review this plan and report back",
+      "Start a Claude session to write tests for this module"
+    ],
+    "brandColor": "#2B3152",
+    "composerIcon": "./assets/composer-icon.png",
+    "logo": "./assets/logo.png"
+  }
+}
