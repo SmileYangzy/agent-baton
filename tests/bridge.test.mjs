@@ -4540,16 +4540,13 @@ test("model check: the dispatch sentence, its off switch, and reading the reply'
   assert.equal(sameModel("picker-model-12[1m]", "gpt-6.2-sol"), null, "opaque ids are not compared");
 });
 
-test("model check against real gateway records: consistent, inconsistent and no record", async () => {
+test("model check against real gateway records: Codex and Claude match and mismatch", async () => {
   const dir = tempDir("baton-model-check-");
   const usagePath = path.join(dir, "usage.jsonl");
   fs.copyFileSync(USAGE_FIXTURE, usagePath);
-  const transcriptPath = path.join(dir, "agy-transcript.jsonl");
   const claudeOrigin = "2b2b2b2b-0000-4000-8000-000000000001";
   const agyOrigin = "3c3c3c3c-0000-4000-8000-000000000002";
-  const agyCid = "4d4d4d4d-0000-4000-8000-000000000003";
   const deliveries = [];
-  const agyBriefs = [];
   const agySent = [];
   const execRuns = [];
   let nextThread = null;
@@ -4559,10 +4556,6 @@ test("model check against real gateway records: consistent, inconsistent and no 
     store: new TaskStore(path.join(dir, "tasks.json")),
     deliverToClaude: async (sid, text, opts) => { deliveries.push({ sid, text }); return { delivered: true, msgId: opts?.msgId || "m", sessionId: sid }; },
     runAgentApi: async (subArgs) => {
-      if (subArgs[0] === "new-conversation") {
-        agyBriefs.push(subArgs.at(-1));
-        return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: agyCid } } }), stderr: "" };
-      }
       if (subArgs[0] === "send-message") agySent.push({ cid: subArgs[3], text: subArgs[4] });
       return { code: 0, timedOut: false, stdout: "{}", stderr: "" };
     },
@@ -4578,8 +4571,6 @@ test("model check against real gateway records: consistent, inconsistent and no 
     listClaudeSessions: () => (bgSpawned ? [{ pid: 1, sessionId: FIXTURE_DESKTOP_SESSION, jobId: FIXTURE_DESKTOP_SESSION.slice(0, 8), cwd: dir, name: "bg", status: "idle", entrypoint: "cli", updatedAt: Date.now() }] : []),
     findClaudeSession: () => null,
     listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
-    resolveTranscript: () => transcriptPath,
-    readTranscript: (tp, opts) => readTranscriptInfo(tp, opts),
     log: () => {},
   });
   const finishCodexTurn = async (threadId, startedAt, output) => {
@@ -4622,46 +4613,7 @@ test("model check against real gateway records: consistent, inconsistent and no 
     const listedRow = (await ctrl.handleAction("codex_task_status", {})).tasks.find((t) => t.codexThreadId === FIXTURE_ASTRA_THREAD);
     assert.equal(listedRow.modelCheck, "mismatch");
 
-    // 3. No gateway record: Antigravity's own traffic does not pass the gateway. The reply still arrives in full.
-    //    A request another app logged under the same id in this window is not Antigravity's.
-    const agy = await ctrl.handleAction("new_task", { prompt: "复核 docs/design.md。", cwd: dir, claudeSessionId: claudeOrigin });
-    assert.equal(agy.modelCheck, true);
-    assert.equal(agyBriefs[0], `复核 docs/design.md。\n\n${MODEL_CHECK_INSTRUCTION}`);
-    fs.appendFileSync(usagePath, JSON.stringify({ t: new Date().toISOString(), agent: "codex", session: agyCid, native_session: agyCid, served: "gpt-6.2-sol", effort: "xhigh", status: 200 }) + "\n", "utf8");
-    fs.writeFileSync(transcriptPath, JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", model: "gemini-4-neon-xhigh", content: "我实际运行的模型是 Gemini 4 Neon，推理等级 xhigh。\n设计文档没有问题。" }) + "\n", "utf8");
-    await ctrl.handleAction("stop_event", { conversationId: agyCid, transcriptPath, modelName: "gemini-4-neon-xhigh", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
-    const agyReport = deliveries.at(-1).text;
-    assert.match(agyReport.split("\n")[0], /^\[Antigravity 任务回报\] 本轮结束/);
-    assert.equal(agyReport.split("\n")[1], "❔ 模型核对：未核到网关记录 — 派单指定 gemini-4-neon-xhigh，自报 Gemini 4 Neon / xhigh，网关记录 未核到（网关日志里没有这一轮的请求）");
-    assert.ok(agyReport.includes("设计文档没有问题。"));
-    assert.equal((await ctrl.handleAction("task_status", { conversationId: agyCid })).modelCheck.verdict, "no_gateway_record");
-    assert.equal((await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid })).modelCheck.verdict, "no_gateway_record");
-    // Reading only the user's turns returns no assistant wording, the model check included.
-    const userTurnsOnly = await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] });
-    assert.deepEqual(userTurnsOnly.modelCheck.selfReport, { model: "Gemini 4 Neon", effort: "xhigh" });
-    assert.ok(!JSON.stringify(userTurnsOnly).includes("我实际运行的模型是") && !JSON.stringify(userTurnsOnly).includes("设计文档没有问题"));
-    assert.equal(userTurnsOnly.modelCheck.line, agyReport.split("\n")[1], "the line shown later is the one the report carried");
-    // A result stored by an earlier build, with reply wording and a path in it, is shown without either.
-    await ctrl.store.mutate((draft) => {
-      const stored = draft.tasks[agyCid].lastModelCheck;
-      stored.selfReport.sentence = "旧版保存的回复原句";
-      stored.selfReport.model = "C:/Users/旧版用户/tools/gemini-4-neon";
-      stored.line = stored.line.replace("Gemini 4 Neon", stored.selfReport.model);
-      stored.note = "旧版字段";
-    });
-    for (const res of [
-      await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] }),
-      await ctrl.handleAction("task_status", { conversationId: agyCid }),
-    ]) {
-      assert.ok(res.modelCheck && !JSON.stringify(res).includes("旧版"), JSON.stringify(res.modelCheck));
-      assert.equal(res.modelCheck.selfReport.model, "gemini-4-neon");
-      assert.ok(res.modelCheck.line.includes("自报 gemini-4-neon / xhigh"), res.modelCheck.line);
-    }
-    // A newer turn nobody waits for leaves no earlier result behind.
-    await ctrl.handleAction("send_message", { conversationId: agyCid, prompt: "顺便记一下。", claudeSessionId: claudeOrigin, autoNotify: false });
-    assert.equal((await ctrl.handleAction("task_status", { conversationId: agyCid })).modelCheck, null);
-
-    // 4. A Claude worker asked for Opus, but its tab's requests went to gpt-6.2-sol (gateway label claude-desktop).
+    // 3. A Claude worker asked for Opus, but its tab's requests went to gpt-6.2-sol (gateway label claude-desktop).
     await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "补单元测试。", cwd: dir, model: "claude-opus-5-5", effort: "max", mode: "background" });
     await ctrl.store.mutate((draft) => { draft.claudeTasks[FIXTURE_DESKTOP_SESSION].turnStartedAt = Date.parse("2026-01-20T10:12:50+08:00"); });
     await ctrl.handleAction("claude_stop_event", { session_id: FIXTURE_DESKTOP_SESSION, hook_event_name: "Stop", last_assistant_message: "Running gpt-6.2-sol at xhigh effort.\nTests added." });
@@ -4740,7 +4692,7 @@ test("model check switches: environment off, per-call override, one-way messages
   }
 });
 
-test("model check: every dispatch tool of the three MCP servers takes model_check and passes it to the broker", async () => {
+test("model check: MCP servers expose model_check only for Codex and Claude targets", async () => {
   const dir = tempDir("baton-model-check-mcp-");
   const brokerPipe = testPipePath();
   const testEnv = {
@@ -4806,17 +4758,15 @@ test("model check: every dispatch tool of the three MCP servers takes model_chec
       const listed = (await rpc("tools/list")).result.tools;
       for (const name of tools) {
         const tool = listed.find((t) => t.name === name);
-        assert.equal(tool?.inputSchema?.properties?.model_check?.type, "boolean", `${plugin} ${name} must accept model_check`);
+        assert.ok(tool, `${plugin} must list ${name}`);
+        assert.equal(tool.inputSchema.properties.model_check?.type, name.startsWith("agy_") ? undefined : "boolean", `${plugin} ${name}`);
       }
     }
-    // Through the Codex server, whose schemas reject unknown arguments: false reaches the broker, the default adds the sentence.
+    // Codex can still dispatch a native Antigravity task without an injected self-report sentence.
     const meta = { threadId: "01a3eeee-0000-7000-8000-000000000001" };
-    const off = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "只输出 JSON。", cwd: dir, model_check: false }, _meta: meta });
-    assert.ok(!off.result.isError, off.result.content?.[0]?.text);
-    assert.equal(briefs.at(-1), "只输出 JSON。");
-    const on = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "复核设计。", cwd: dir }, _meta: meta });
-    assert.ok(!on.result.isError, on.result.content?.[0]?.text);
-    assert.equal(briefs.at(-1), `复核设计。\n\n${MODEL_CHECK_INSTRUCTION}`);
+    const res = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "复核设计。", cwd: dir }, _meta: meta });
+    assert.ok(!res.result.isError, res.result.content?.[0]?.text);
+    assert.equal(briefs.at(-1), "复核设计。");
   } finally {
     for (const child of children) { try { child.kill(); } catch {} }
     await srv.close();
@@ -4914,71 +4864,72 @@ test("model check: only this turn's requests from this app count, results stay c
   }
 });
 
-test("model check: a follow-up that fails to send keeps a result that arrived while it was being sent", async () => {
-  const dir = tempDir("baton-model-check-rollback-");
-  const tp = path.join(dir, "transcript_full.jsonl");
+test("Antigravity reports use native metadata without a self-report or gateway check", async (t) => {
+  const dir = tempDir("baton-agy-native-model-");
+  const transcriptPath = path.join(dir, "transcript_full.jsonl");
+  const usagePath = path.join(dir, "usage.jsonl");
   const cid = "7d7d7d7d-0000-4000-8000-000000000031";
   const tab = "2b2b2b2b-0000-4000-8000-000000000031";
-  const deliveries = [];
-  let nextStep = 1;
-  let clock = Date.now();
-  let duringSend = null;
-  fs.writeFileSync(tp, "", "utf8");
-  const appendStep = (content) => fs.appendFileSync(tp, JSON.stringify({ step_index: nextStep++, type: "PLANNER_RESPONSE", model: "gemini-4-neon-xhigh", content }) + "\n", "utf8");
+  const requested = "gemini-4-neon-xhigh";
+  const briefs = [];
+  const reports = [];
   const ctrl = createBridgeController({
-    env: { ...process.env, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "no-usage.jsonl"), AGENT_BATON_MODEL_CHECK: "" },
+    env: { ...process.env, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_MAGPIE_USAGE_PATH: usagePath, AGENT_BATON_MODEL_CHECK: "1" },
     store: new TaskStore(path.join(dir, "tasks.json")),
     runAgentApi: async (args) => {
-      if (args[0] === "new-conversation") {
-        return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: cid } } }), stderr: "" };
-      }
-      if (args[0] === "send-message" && duringSend) {
-        const fn = duringSend;
-        duringSend = null;
-        return fn();
-      }
-      return { code: 0, timedOut: false, stdout: "", stderr: "" };
+      briefs.push(args.at(-1));
+      const stdout = args[0] === "new-conversation" ? JSON.stringify({ conversationId: cid }) : "{}";
+      return { code: 0, timedOut: false, stdout, stderr: "" };
     },
-    // The conversation is still busy with the queued follow-up, so each Stop settles one bridge turn.
-    callLs: async (method) => (method === "GetConversation" ? { conversation: { state: { runState: "RUN_STATE_RUNNING" } } } : {}),
+    callLs: async () => ({}),
     deliverToClaude: async (sessionId, text, opts) => {
-      deliveries.push({ sessionId, text });
+      reports.push(text);
       return { delivered: true, msgId: opts.msgId, sessionId };
     },
-    listClaudeSessions: () => [],
-    findDesktopSuccessor: () => null,
-    findDesktopRecord: () => null,
     listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
-    resolveTranscript: () => tp,
-    readTranscript: (p, o) => readTranscriptInfo(p, o),
+    resolveTranscript: () => transcriptPath,
+    readTranscript: (p, opts) => readTranscriptInfo(p, opts),
     sendSentinel: async () => ({}),
-    nowFn: () => clock,
     maintenanceIntervalMs: 0,
     log: () => {},
   });
-  const stop = () => ctrl.handleAction("stop_event", { conversationId: cid, transcriptPath: tp, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
-  const storedSelfModel = () => ctrl.store.getTask(cid).lastModelCheck?.selfReport?.model;
+  const stop = async (step_index, model, content) => {
+    fs.appendFileSync(transcriptPath, JSON.stringify({ step_index, model, content, type: "PLANNER_RESPONSE" }) + "\n");
+    assert.equal((await ctrl.handleAction("stop_event", { conversationId: cid, transcriptPath, terminationReason: "NO_TOOL_CALL", fullyIdle: true })).delivered, true);
+    return reports.at(-1);
+  };
   try {
-    // Turn 2 is queued while turn 1 runs; turn 1's report then stores its result.
-    await ctrl.handleAction("new_task", { prompt: "复核设计。", cwd: dir, claudeSessionId: tab });
-    await ctrl.handleAction("send_message", { conversationId: cid, prompt: "补充一条。", claudeSessionId: tab });
-    clock += 60_000;
-    appendStep("我实际运行的是 Gemini 4 Neon，推理等级 xhigh。");
-    assert.equal((await stop()).delivered, true);
-    assert.equal(storedSelfModel(), "Gemini 4 Neon");
+    const job = await ctrl.handleAction("new_task", { prompt: "复核设计。", cwd: dir, claudeSessionId: tab, model: requested });
+    // Simulate a pre-upgrade turn and a misleading gateway row under the same conversation ID.
+    await ctrl.store.mutate((draft) => { draft.tasks[cid].modelCheck = true; });
+    fs.writeFileSync(usagePath, JSON.stringify({ t: new Date().toISOString(), session: cid, native_session: cid, served: "gpt-6.2-sol", effort: "xhigh", status: 200 }) + "\n");
+    const report = await stop(1, requested, "EFFORT LEVEL: 1.00，未暴露模型 ID。\n已读分支 neon/design-neon-20261210。");
+    const resumed = await ctrl.handleAction("send_message", { conversationId: cid, prompt: "再确认一条。", claudeSessionId: tab, modelCheck: true });
+    const switched = await stop(2, "gemini-4-argon-high", "复核完毕。");
 
-    // Turn 3 is sent while turn 2 runs. Turn 2 reports during that send, then the send fails: turn 2's result stays
-    // instead of turn 1's coming back.
-    duringSend = async () => {
-      clock += 60_000;
-      appendStep("我实际运行的是 Gemini 4 Argon，推理等级 high。");
-      assert.equal((await stop()).delivered, true);
-      return { code: 1, timedOut: false, stdout: "", stderr: "send refused" };
-    };
-    await assert.rejects(ctrl.handleAction("send_message", { conversationId: cid, prompt: "再补一条。", claudeSessionId: tab }), /send refused/);
-    assert.match(deliveries.at(-1).text.split("\n")[1], /自报 Gemini 4 Argon \/ high/);
-    assert.equal(storedSelfModel(), "Gemini 4 Argon");
-    assert.equal((await ctrl.handleAction("task_status", { conversationId: cid })).modelCheck.selfReport.model, "Gemini 4 Argon");
+    await t.test("matching metadata is shown without a model check, even for legacy tasks", () => {
+      assert.match(report.split("\n")[1], /^- 标题: /);
+      assert.ok(report.includes(`- 模型: 请求=${requested} / 实际=${requested}`), report);
+      assert.doesNotMatch(report, /模型核对|网关记录|注意:/);
+      assert.match(report, /neon\/design-neon-20261210/);
+      assert.equal(briefs[0], "复核设计。");
+      assert.equal(job.modelCheck, undefined);
+    });
+    await t.test("changed metadata still warns on a follow-up", () => {
+      assert.match(switched, /- 注意: 实际运行模型 \(gemini-4-argon-high\) 与请求模型 \(gemini-4-neon-xhigh\) 不同/);
+      assert.doesNotMatch(switched, /模型核对|网关记录/);
+      assert.equal(briefs[1], "再确认一条。");
+      assert.equal(resumed.modelCheck, undefined);
+    });
+    const legacyCheck = buildModelCheck({ requestedModel: requested, replyContent: "我实际运行在 Gemini 4 Argon。" });
+    await ctrl.store.mutate((draft) => { draft.tasks[cid].lastModelCheck = legacyCheck; });
+    await t.test("status and transcript no longer surface legacy checks", async () => {
+      const status = await ctrl.handleAction("task_status", { conversationId: cid });
+      assert.equal(status.observedModel, "gemini-4-argon-high");
+      assert.equal(status.modelCheck, undefined);
+      const transcript = await ctrl.handleAction("read_agy_transcript", { conversationId: cid, roles: ["user"] });
+      assert.equal(transcript.modelCheck, undefined);
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
