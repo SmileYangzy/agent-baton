@@ -9,8 +9,9 @@ description: Dispatch tasks from Antigravity Desktop to Codex Desktop (built-in 
 
 ## 1. 按能力派发到 Codex（`codex_new_task`）
 
-- **内置浏览器 / Computer Use / 人工接管**：传 `requires: ["iab"]` / `["chrome"]` / `["desktop_control"]` / `["human_takeover"]` 或 `mode: "desktop_relay"`，严格走 Codex 桌面端 Relay，绝不静默降级到 `codex exec`。
-- **持久化代码/研究线程**：省略 `requires`，`mode: "auto"` 启动持久化 `codex exec --json`，完成后自动回传结果到本 Antigravity 对话。
+- **内置浏览器 / Computer Use / 人工接管**：传 `requires: ["iab"]` / `["chrome"]` / `["desktop_control"]` / `["human_takeover"]` 或 `mode: "desktop_relay"`，Broker 通过 Codex 桌面端 Relay 派单；Relay 离线时留在队列。这里说的是 Broker 的派发模式，不限制线程内的 `exec` 或 shell 工具。
+- **持久化代码/研究线程**：省略 `requires`，`mode: "auto"` 优先使用在线的 Relay，否则用持久化 `codex exec --json`，完成后自动回传到本 Antigravity 对话。
+- **任务书**：`requires` 只声明最低所需能力，不是工具白名单。不要另加 shell、脚本、Edge 或其他浏览器禁令；如果需要用户已有的登录态，可让 Codex 使用用户的 Edge。批量任务记录失败项并继续处理其他项，不写“首个失败就停”。`cwd` 填实际工作目录，Relay 会匹配最近的上级 Codex 项目。收到 `briefWarnings` 时按原句检查是否误限工具；收到 Stop hook 信任提醒时，请用户在 Codex 中信任该 hook。
 
 ## 2. 追问与读线程历史
 

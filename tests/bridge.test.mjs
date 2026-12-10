@@ -62,6 +62,14 @@ function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function stagePlugin(t, plugin) {
+  const dir = tempDir("baton-staged-mcp-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(path.join(REPO_ROOT, plugin), dir, { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, "shared"), path.join(dir, "shared"), { recursive: true });
+  return dir;
+}
+
 function testPipePath() {
   const id = crypto.randomBytes(8).toString("hex");
   return process.platform === "win32"
@@ -382,11 +390,8 @@ test("lifecycle: follow-up Stop during send-message, duplicate cancel dedupe, cr
   }
 });
 
-test("MCP stdio server speaks newline-delimited JSON-RPC and negotiates supported protocol versions", async () => {
-  const sharedTarget = path.join(REPO_ROOT, "claude-plugin", "shared");
-  fs.cpSync(path.join(REPO_ROOT, "shared"), sharedTarget, { recursive: true });
-
-  const mcpScript = path.join(REPO_ROOT, "claude-plugin", "scripts", "claude-mcp.mjs");
+test("MCP stdio server speaks newline-delimited JSON-RPC and negotiates supported protocol versions", async (t) => {
+  const mcpScript = path.join(stagePlugin(t, "claude-plugin"), "scripts", "claude-mcp.mjs");
   const child = spawn(process.execPath, [mcpScript], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -687,11 +692,8 @@ test("reverse direction: Antigravity -> Claude (existing session, desktop_relay,
   }
 });
 
-test("Antigravity antigravity-mcp.mjs exposes all 15 bidirectional tools over newline MCP stdio", async () => {
-  const sharedTarget = path.join(REPO_ROOT, "antigravity-plugin", "shared");
-  fs.cpSync(path.join(REPO_ROOT, "shared"), sharedTarget, { recursive: true });
-
-  const mcpScript = path.join(REPO_ROOT, "antigravity-plugin", "scripts", "antigravity-mcp.mjs");
+test("Antigravity antigravity-mcp.mjs exposes all 15 bidirectional tools over newline MCP stdio", async (t) => {
+  const mcpScript = path.join(stagePlugin(t, "antigravity-plugin"), "scripts", "antigravity-mcp.mjs");
   const child = spawn(process.execPath, [mcpScript], { stdio: ["pipe", "pipe", "pipe"] });
   const responses = [];
   let buf = "";
@@ -1833,6 +1835,7 @@ test("Codex capability routing, Desktop Relay long-poll, pre-bind takeover, stal
     },
     sendSentinel: async (opts) => { sentinels.push(opts); return { toast: { sent: true }, feishu: { sent: true } }; },
     findCodexRollout: async () => null,
+    checkCodexStopHook: async () => ({ trustStatus: "trusted" }),
     reconcileLeaseMs: 40,
     pollLeaseMs: 40,
     log: () => {},
@@ -2301,6 +2304,7 @@ test("sidebar-first auto routing, Relay disconnect cleanup, and permanent Codex 
       completion: Promise.resolve({ ok: true, outcome: "completed", threadId: execTid, output: "EXEC_FALLBACK_OK", error: null, durationMs: 50 }),
     }),
     findCodexRollout: async () => null,
+    checkCodexStopHook: async () => ({ trustStatus: "trusted" }),
     log: () => {},
   });
 

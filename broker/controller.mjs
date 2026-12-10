@@ -16,6 +16,7 @@ import {
   getAgyProjectsDir,
   getBridgePipePath,
   getClaudeSessionsDir,
+  getCodexHomeDir,
   getCouncilClaudeModel,
   getCouncilCodexModel,
   getDefaultCodexModel,
@@ -68,6 +69,8 @@ import {
   readCodexTranscriptTurns,
   runCodexCouncilMember,
 } from "../shared/codex-hygiene.mjs";
+import { inspectCodexStopHook } from "../shared/codex-hook-trust.mjs";
+import { codexBriefWarnings, codexRelayWaitSeconds, readCodexRolloutTail } from "../shared/codex-relay.mjs";
 import {
   defaultSkeletonPath,
   describeServedModels,
@@ -99,6 +102,9 @@ const MAX_REPLY_CHARS = 6000;
 const UNMATCHED_STOP_TTL_MS = 60_000;
 const AGY_ADAPTER_TTL_MS = 45_000;
 const CODEX_RELAY_TTL_MS = 60_000;
+const CODEX_HOOK_TRUST_TTL_MS = 10 * 60_000;
+const CODEX_ROLLOUT_GRACE_MS = 60_000;
+const CODEX_ROLLOUT_TRACK_MS = 24 * 3600_000;
 const DESKTOP_CAPABILITIES = new Set(["iab", "chrome", "desktop_control", "human_takeover"]);
 const RELAY_BIND_TIMEOUT_MS = 10 * 60_000;
 const UNDELIVERABLE_AFTER_MS = 48 * 3600_000;
@@ -467,15 +473,21 @@ function formatClaudeReplyForAgy(task, { outcome, errorText, replyContent, trans
   return lines.join("\n");
 }
 
-function formatCodexReply(task, { outcome, errorText, replyContent, transcriptPath, replyId, served = undefined, modelCheck = null }) {
+function codexTurnTitle(task, nativeFollowUp) {
+  const title = task.title || task.codexThreadId || task.taskId;
+  return nativeFollowUp ? `${title}（用户在 Codex 中续聊 · 第 ${task.turnSeq} 轮）` : labelTurnTitle(title, task.turnSeq);
+}
+
+function formatCodexReply(task, { outcome, errorText, replyContent, transcriptPath, replyId, served = undefined, modelCheck = null, stopSource = null, nativeFollowUp = false }) {
   const statusLabel = outcome === "error" ? "执行出错" : "本轮结束";
   const lines = [
     `[Codex 任务回报${turnRoundTag(task.turnSeq, "本线程")}] ${statusLabel}`,
     ...(modelCheck?.line ? [modelCheck.line] : []),
-    `- 标题: ${labelTurnTitle(task.title || task.codexThreadId || task.taskId, task.turnSeq)}`,
+    `- 标题: ${codexTurnTitle(task, nativeFollowUp)}`,
     `- Codex 线程ID: ${task.codexThreadId || task.taskId}`,
     `- 模式: ${task.mode || "exec"}${Array.isArray(task.requires) && task.requires.length > 0 ? ` (能力: ${task.requires.join(", ")})` : ""}`,
     `- 回报ID: ${replyId}`,
+    ...(stopSource === "rollout" ? ["- 回报来源: rollout 兜底（未收到本轮 Stop hook 事件）"] : []),
   ];
   if (task.cwd) lines.push(`- 工作目录: ${task.cwd}`);
   lines.push(...servedModelLines(task, served, { requestedModel: task.requestedModel || null, requestedEffort: task.reasoningEffort || null }));
@@ -583,6 +595,7 @@ export function createBridgeController({
   queueCodexMessage = (tid, text, opts) => queueCodexThreadMessage(tid, text, { ...opts, env }),
   findCodexRollout = (tid) => findCodexRolloutPath(tid, { env }),
   readCodexTranscript = (rp, opts) => readCodexTranscriptTurns(rp, opts),
+  checkCodexStopHook = (cwd) => inspectCodexStopHook({ env, cwd }),
   lookupServedUsage = (lookups, opts) => scanMagpieUsage(lookups, { usagePath: getMagpieUsagePath(env), ...opts }),
   // Claude Desktop session records (local_*.json): follow a tab whose CLI session id changed (import, model switch, rewind).
   findDesktopSuccessor = (cliSessionId) => findClaudeDesktopSuccessor(cliSessionId, { env }),
@@ -613,6 +626,48 @@ export function createBridgeController({
   let replayChain = Promise.resolve();
   // Codex exec turns launched by THIS Broker instance (their completion promise commits the outcome).
   const activeExecRuns = new Set();
+  const codexRolloutCursors = new Map();
+  const deferredCodexStops = new Map();
+  let codexHookCache = null;
+  let codexHookCheck = null;
+
+  async function checkDesktopStopHook(cwd) {
+    let signature = null;
+    try {
+      const info = fs.statSync(path.join(getCodexHomeDir(env), "hooks.json"));
+      signature = `${info.mtimeMs}:${info.size}`;
+    } catch {}
+    if (codexHookCache?.signature === signature && nowFn() - codexHookCache.checkedMs < CODEX_HOOK_TRUST_TTL_MS) {
+      return codexHookCache.result;
+    }
+    if (codexHookCheck?.signature === signature) return codexHookCheck.promise;
+    const check = { signature };
+    codexHookCheck = check;
+    check.promise = (async () => {
+      let status;
+      try { status = await checkCodexStopHook(cwd); }
+      catch { status = { reason: "app-server check failed" }; }
+      const checkedMs = nowFn();
+      const result = { trustStatus: status?.trustStatus ?? "unknown", checkedAt: new Date(checkedMs).toISOString(),
+        ...(status?.reason ? { reason: status.reason } : {}) };
+      if (codexHookCheck === check) {
+        codexHookCache = { signature, checkedMs, result };
+        codexHookCheck = null;
+      }
+      return result;
+    })();
+    return check.promise;
+  }
+
+  function readTrackedCodexRollout(threadId, rolloutPath) {
+    if (!rolloutPath) return null;
+    try {
+      const read = readCodexRolloutTail(rolloutPath, codexRolloutCursors.get(threadId));
+      codexRolloutCursors.set(threadId, read);
+      return read.turns;
+    } catch { return null; }
+  }
+
   // Next allowed retry time per Antigravity delivery (in-memory backoff for the maintenance tick).
   const agyRetryAt = new Map();
   // Short-lived holds on queued Claude replies (hook peek -> ack, claim -> ack) so the maintenance tick and claims never
@@ -783,6 +838,7 @@ export function createBridgeController({
     }
     for (const xt of Object.values(draft.codexTasks || {})) {
       fixTarget(xt?.replyTarget);
+      fixTarget(xt?.desktopOriginReplyTarget);
       for (const r of Array.isArray(xt?.pendingReplies) ? xt.pendingReplies : []) fixReply(r);
     }
     for (const c of Object.values(draft.councils || {})) {
@@ -1094,6 +1150,7 @@ export function createBridgeController({
   // Active Codex Desktop Relay long-poll waiters & heartbeat tracking.
   const codexRelayWaiters = new Set();
   let codexRelayLastSeenAt = 0;
+  let codexRelayConsecutiveEmpty = 0;
   let codexRelayThreadId = null;
 
   function isAgyAdapterFresh() {
@@ -1292,6 +1349,9 @@ export function createBridgeController({
     for (const xt of Object.values(draft.codexTasks || {})) {
       if (!Array.isArray(xt.pendingCodexDeliveries) || xt.pendingCodexDeliveries.length === 0) continue;
       const before = xt.pendingCodexDeliveries.length;
+      if (xt.pendingCodexDeliveries.some((d) => d.replyId === xt.lastReplyId && replyIdsSet.has(d.replyId))) {
+        xt.lastReplyDeliveredAt = nowIso;
+      }
       xt.pendingCodexDeliveries = xt.pendingCodexDeliveries.filter((d) => !replyIdsSet.has(d.replyId));
       if (xt.pendingCodexDeliveries.length < before) {
         removed += before - xt.pendingCodexDeliveries.length;
@@ -1392,6 +1452,8 @@ export function createBridgeController({
     observedModel = null,
     pauseCheck = false,
     spooledAt = null,
+    stopSource = null,
+    codexTurn = null,
   } = {}) {
     // Served model for this turn from the Magpie gateway log (looked up before entering the store lock).
     let served = undefined;
@@ -1403,8 +1465,8 @@ export function createBridgeController({
       const servedSessionId = pre?.codexThreadId || (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(String(taskKey)) ? taskKey : null);
       if (servedSessionId) {
         served = lookupServedSummary(servedSessionId, {
-          sinceMs: typeof pre?.turnStartedAt === "number" ? pre.turnStartedAt : toMs(pre?.createdAt),
-          untilMs: Date.now(),
+          sinceMs: codexTurn?.startedAt ?? pre?.turnStartedAt ?? toMs(pre?.createdAt),
+          untilMs: codexTurn?.completedAt ?? Date.now(),
           agentKind: "codex",
         });
       }
@@ -1428,31 +1490,54 @@ export function createBridgeController({
       if (typeof spooledAt === "number" && typeof t.turnStartedAt === "number" && spooledAt < t.turnStartedAt) {
         return { skipped: true, reason: "stale_spooled_stop", codexThreadId: t.codexThreadId || actualKey };
       }
+      const skip = (reason) => ({ skipped: true, reason, codexThreadId: t.codexThreadId || actualKey });
+      if (typeof expectedTurnSeq === "number" && expectedTurnSeq !== t.turnSeq) return skip("stale_turn_seq");
+      const desktopStop = Boolean(stopSource && t.mode === "desktop_relay" && t.codexThreadId);
+      const nativeFollowUp = desktopStop && !t.awaitingReply && codexTurn?.trigger === "composer"
+        && Boolean(turnId && t.lastDeliveredTurnSeq > 0);
+      const startsAt = codexTurn?.startedAt;
+      if (desktopStop) {
+        const since = t.turnStartedAt;
+        const lowerBound = codexTurn?.approximateStart && typeof since === "number" ? Math.floor(since / 1000) * 1000 : since;
+        const eventAt = startsAt ?? codexTurn?.completedAt;
+        if (eventAt != null && lowerBound != null && eventAt < lowerBound) return skip("stale_codex_turn");
+        const last = t.lastDesktopTurnAt ?? (!t.awaitingReply ? toMs(t.updatedAt) : null);
+        if (eventAt != null && last != null && eventAt <= last) return skip("stale_codex_turn");
+        // A native turn must not consume an explicit send reservation; a relay job still in
+        // the pending queue cannot have started its Codex turn yet.
+        if (t.awaitingReply && t.codexSendDeliveryId && t.status !== "waiting_for_user"
+          && (codexTurn?.trigger === "composer" || draft.codexRelayJobs[t.codexSendDeliveryId]?.status === "pending")) {
+          return skip("reserved_relay_reply");
+        }
+      }
+      if (!nativeFollowUp && (!t.awaitingReply || (Number(t.lastDeliveredTurnSeq) || 0) >= (Number(t.turnSeq) || 1))) {
+        return skip("already_delivered");
+      }
+      if (turnId) t.seenTurnIds = [...(t.seenTurnIds || []), turnId].slice(-20);
+      if (desktopStop) {
+        // Turn IDs handle hook/rollout races. The timestamp also fences off replay of IDs beyond the recent set.
+        const mark = startsAt ?? codexTurn?.completedAt ?? (!turnId ? (spooledAt ?? Date.now()) : null);
+        if (mark != null) t.lastDesktopTurnAt = mark;
+      }
       if (pauseCheck && t.pauseNextStop) {
         t.pauseNextStop = false;
         t.status = "waiting_for_user";
-        if (turnId) {
-          t.seenTurnIds = [...(Array.isArray(t.seenTurnIds) ? t.seenTurnIds : []), turnId].slice(-20);
-        }
         t.updatedAt = new Date().toISOString();
         return { paused: true, reason: "waiting_for_user", codexThreadId: t.codexThreadId || actualKey };
       }
-      if (typeof expectedTurnSeq === "number" && expectedTurnSeq !== t.turnSeq) {
-        return { skipped: true, reason: "stale_turn_seq", codexThreadId: t.codexThreadId || actualKey };
-      }
-      if (!t.awaitingReply || (Number(t.lastDeliveredTurnSeq) || 0) >= (Number(t.turnSeq) || 1)) {
-        return { skipped: true, reason: "already_delivered", codexThreadId: t.codexThreadId || actualKey };
+      if (nativeFollowUp) {
+        t.turnSeq = (Number(t.turnSeq) || 1) + 1;
+        t.turnStartedAt = startsAt ?? Date.now();
       }
 
       const nowIso = new Date().toISOString();
-      const durationSec = t.turnStartedAt ? Math.max(0, Math.round((Date.now() - t.turnStartedAt) / 1000)) : 0;
+      const durationStart = startsAt ?? t.turnStartedAt;
+      const durationSec = durationStart ? Math.max(0, Math.round(((codexTurn?.completedAt ?? Date.now()) - durationStart) / 1000)) : 0;
       const summary = (replyContent || errorText || outcome).slice(0, 300);
 
       t.awaitingReply = false;
       t.lastDeliveredTurnSeq = t.turnSeq;
-      if (turnId) {
-        t.seenTurnIds = [...(Array.isArray(t.seenTurnIds) ? t.seenTurnIds : []), turnId].slice(-20);
-      }
+      t.codexSendDeliveryId = null;
       t.status = outcome;
       t.lastError = outcome === "error" ? (errorText || "Codex execution failed") : null;
       if (transcriptPath) t.lastTranscriptPath = transcriptPath;
@@ -1465,12 +1550,17 @@ export function createBridgeController({
       if (served !== undefined) t.lastServed = compactServed(served, { turnSeq: t.turnSeq || 1 });
       t.lastReplySummary = summary;
       t.updatedAt = nowIso;
-      const modelCheck = modelCheckFor(t, { outcome, replyContent, served, requestedEffort: t.reasoningEffort || null });
+      const modelCheck = nativeFollowUp ? null : modelCheckFor(t, { outcome, replyContent, served, requestedEffort: t.reasoningEffort || null });
       if (modelCheck) t.lastModelCheck = modelCheck;
       else delete t.lastModelCheck;
 
       const replyId = crypto.randomUUID();
-      const messageText = formatCodexReply(t, {
+      t.lastReplyId = replyId;
+      t.lastReplySource = stopSource;
+      t.lastReplyDeliveredAt = null;
+      t.lastDeliveryError = null;
+      const reportTask = nativeFollowUp ? { ...t, requestedModel: null, reasoningEffort: null } : t;
+      const messageText = formatCodexReply(reportTask, {
         outcome,
         errorText: outcome === "error" ? (errorText || "Codex execution failed") : "",
         replyContent,
@@ -1478,9 +1568,11 @@ export function createBridgeController({
         replyId,
         served,
         modelCheck,
+        stopSource,
+        nativeFollowUp,
       });
 
-      const turnTitle = labelTurnTitle(t.title, t.turnSeq);
+      const turnTitle = codexTurnTitle(t, nativeFollowUp);
       const sentinel = {
         event: outcome === "error" ? "error" : "long_complete",
         title: outcome === "error" ? `Codex 任务出错：${turnTitle}` : `Codex 长任务完成：${turnTitle}`,
@@ -1489,7 +1581,7 @@ export function createBridgeController({
         idempotencyKey: `bridge-cdx-${String(t.codexThreadId || actualKey).slice(0, 8)}-${t.turnSeq || 1}`,
       };
 
-      const target = t.replyTarget;
+      const target = nativeFollowUp && Object.hasOwn(t, "desktopOriginReplyTarget") ? t.desktopOriginReplyTarget : t.replyTarget;
       if (target?.kind === "claude" && target.sessionId) {
         const replyObj = {
           replyId,
@@ -1594,7 +1686,7 @@ export function createBridgeController({
     );
   }
 
-  async function processCodexStopEvent(payload = {}) {
+  async function processCodexStopEvent(payload = {}, rolloutTurn = null) {
     const threadId = String(payload.thread_id || payload.threadId || payload.session_id || payload.sessionId || "").trim();
     if (!threadId) return { ignored: true, reason: "missing_thread_id" };
     pruneUnmatchedStops();
@@ -1608,9 +1700,10 @@ export function createBridgeController({
     }
 
     const hookEvent = String(payload.hook_event_name || "Stop").trim();
-    const errorText = String(payload.error || "").trim();
+    const errorText = rolloutTurn?.errorText ?? String(payload.error || "").trim();
     const isFailure = hookEvent === "StopFailure" || Boolean(errorText);
     const directMsg = typeof payload.last_assistant_message === "string" ? payload.last_assistant_message.trim() : "";
+    const spooledAt = typeof payload._spooledAt === "number" ? payload._spooledAt : null;
     let transcriptPath = typeof payload.transcript_path === "string" && payload.transcript_path.trim()
       ? payload.transcript_path.trim()
       : existing.lastTranscriptPath || null;
@@ -1618,8 +1711,43 @@ export function createBridgeController({
       const meta = await findCodexRollout(threadId).catch(() => null);
       if (meta?.rolloutPath) transcriptPath = meta.rolloutPath;
     }
-    let replyContent = directMsg;
-    if (!replyContent && !isFailure && transcriptPath) {
+    let turnId = rolloutTurn?.turnId || (typeof (payload.turn_id || payload.turnId) === "string"
+      ? String(payload.turn_id || payload.turnId).trim() || null
+      : null);
+    let codexTurn = rolloutTurn;
+    if (!rolloutTurn && existing.mode === "desktop_relay" && !existing.seenTurnIds?.includes(turnId)) {
+      const turns = readTrackedCodexRollout(threadId, transcriptPath);
+      if (turnId) codexTurn = turns?.get(turnId) || null;
+      else if (turns) {
+        // Older Stop payloads may omit turn_id. Bind a Stop to the most recent observed start before receipt.
+        const receivedAt = spooledAt ?? Date.now();
+        for (const candidate of turns.values()) {
+          if (candidate.startedAt != null && candidate.startedAt <= receivedAt && candidate.startedAt >= (codexTurn?.startedAt ?? 0)) {
+            codexTurn = candidate;
+          }
+        }
+        turnId = codexTurn?.turnId || null;
+      }
+      if (codexTurn?.trigger === "composer" && turns && !existing.codexSendDeliveryId) {
+        // A later healthy Stop must not overtake an earlier missing one and take its round number.
+        const older = [...turns.values()].some((turn) => {
+          const at = turn.startedAt ?? turn.completedAt;
+          return turn.completedAt != null && turn.completedAt < codexTurn.startedAt
+            && at >= (existing.turnStartedAt || 0) && at > (existing.lastDesktopTurnAt || 0)
+            && !existing.seenTurnIds?.includes(turn.turnId)
+            && (turn.trigger === "composer" || (existing.awaitingReply && turn.trigger === "app_tool_create_thread"));
+        });
+        if (older) {
+          const pending = deferredCodexStops.get(threadId) || new Map();
+          pending.set(turnId, { payload: { ...payload, turn_id: turnId }, turn: codexTurn });
+          deferredCodexStops.set(threadId, pending);
+          return { buffered: true, reason: "earlier_codex_turn_pending", codexThreadId: threadId };
+        }
+      }
+    }
+    let replyContent = directMsg || codexTurn?.replyContent;
+    // On rollout recovery use only the terminal record's text, never the transcript's (possibly newer) last answer.
+    if (!replyContent && !isFailure && !rolloutTurn && transcriptPath && existing.awaitingReply && !codexTurn && !existing.seenTurnIds?.includes(turnId)) {
       try {
         const parsed = readCodexTranscript(transcriptPath, { tailTurns: 4, maxCharsPerTurn: MAX_REPLY_CHARS });
         const lastAssistant = [...parsed.turns].reverse().find((x) => x.role === "assistant");
@@ -1627,18 +1755,16 @@ export function createBridgeController({
       } catch {}
     }
 
-    const turnId = typeof (payload.turn_id || payload.turnId) === "string"
-      ? String(payload.turn_id || payload.turnId).trim() || null
-      : null;
-
     return await commitCodexTaskOutcome(threadId, {
       turnId,
-      outcome: isFailure ? "error" : "completed",
+      outcome: rolloutTurn?.outcome ?? (isFailure ? "error" : "completed"),
       replyContent: replyContent || null,
       errorText,
       transcriptPath,
       pauseCheck: !isFailure,
-      spooledAt: typeof payload._spooledAt === "number" ? payload._spooledAt : null,
+      spooledAt,
+      stopSource: rolloutTurn ? "rollout" : "hook",
+      codexTurn,
     });
   }
 
@@ -2587,7 +2713,7 @@ export function createBridgeController({
   async function runMaintenanceTick() {
     if (maintenanceRunning) return { skipped: true, reason: "already_running" };
     maintenanceRunning = true;
-    const report = { redelivered: 0, retargeted: 0, markedUndeliverable: 0, agyRetried: 0, relaysExpired: 0, relayNoticesSent: 0, execReconciled: 0 };
+    const report = { redelivered: 0, retargeted: 0, markedUndeliverable: 0, agyRetried: 0, relaysExpired: 0, relayNoticesSent: 0, execReconciled: 0, rolloutReconciled: 0 };
     try {
       const nowMs = nowFn();
       const nowIso = new Date(nowMs).toISOString();
@@ -2747,6 +2873,38 @@ export function createBridgeController({
         });
         report.execReconciled += 1;
       }
+
+      // 5. Desktop Stop may never run (for example, after its command changes and Codex requires fresh trust).
+      const recentThreads = new Set();
+      for (const t of Object.values(store.getSnapshot().codexTasks || {})) {
+        const tid = t?.codexThreadId;
+        const updatedAt = toMs(t?.updatedAt);
+        if (t?.mode !== "desktop_relay" || !tid || updatedAt === null || nowMs - updatedAt > CODEX_ROLLOUT_TRACK_MS) continue;
+        recentThreads.add(tid);
+        const meta = await findCodexRollout(tid).catch(() => null);
+        const rolloutPath = meta?.rolloutPath || t.lastTranscriptPath;
+        const turns = readTrackedCodexRollout(tid, rolloutPath);
+        if (!turns) continue;
+        const candidates = new Map([...turns.values()].filter((turn) => turn.completedAt != null
+          && nowMs - turn.completedAt >= CODEX_ROLLOUT_GRACE_MS && !t.seenTurnIds?.includes(turn.turnId)
+          && (t.awaitingReply || turn.trigger === "composer")).map((turn) => [turn.turnId, turn]));
+        const deferred = deferredCodexStops.get(tid);
+        for (const [id, hook] of deferred || []) candidates.set(id, turns.get(id) || hook.turn);
+        const turnTime = (turn) => turn.startedAt ?? turn.completedAt;
+        for (const turn of [...candidates.values()].sort((a, b) => turnTime(a) - turnTime(b))) {
+          const hook = deferred?.get(turn.turnId);
+          if (hook) {
+            const result = await processCodexStopEvent(hook.payload);
+            if (!result?.buffered) deferred.delete(turn.turnId);
+          } else {
+            const result = await processCodexStopEvent({ thread_id: tid, transcript_path: rolloutPath }, turn);
+            if (result?.replyId || result?.paused) report.rolloutReconciled += 1;
+          }
+        }
+        if (deferred?.size === 0) deferredCodexStops.delete(tid);
+      }
+      for (const tid of codexRolloutCursors.keys()) if (!recentThreads.has(tid)) codexRolloutCursors.delete(tid);
+      for (const tid of deferredCodexStops.keys()) if (!recentThreads.has(tid)) deferredCodexStops.delete(tid);
     } finally {
       maintenanceRunning = false;
     }
@@ -5087,19 +5245,20 @@ export function createBridgeController({
           const reboundCodex = [];
           const agyFlushCodex = [];
           const claudeFlushCodex = [];
+          const matchesCodexTarget = (target) => (fromClaudeSid && target?.kind === "claude" && target.sessionId === fromClaudeSid)
+            || (fromAgyCid && target?.kind === "agy" && target.conversationId === fromAgyCid);
           for (const [tid, xt] of Object.entries(draft.codexTasks || {})) {
-            const matchesFromClaude = fromClaudeSid
-              && ((xt.replyTarget?.kind === "claude" && xt.replyTarget.sessionId === fromClaudeSid)
-                || (Array.isArray(xt.pendingReplies) && xt.pendingReplies.some((r) => r.targetSessionId === fromClaudeSid)));
-            const matchesFromAgy = fromAgyCid
-              && xt.replyTarget?.kind === "agy" && xt.replyTarget.conversationId === fromAgyCid;
-            if (!matchesFromClaude && !matchesFromAgy) continue;
+            const matchesCurrent = matchesCodexTarget(xt.replyTarget);
+            const matchesOrigin = matchesCodexTarget(xt.desktopOriginReplyTarget);
+            const matchesPending = fromClaudeSid && Array.isArray(xt.pendingReplies) && xt.pendingReplies.some((r) => r.targetSessionId === fromClaudeSid);
+            if (!matchesCurrent && !matchesOrigin && !matchesPending) continue;
             const hasQueued = (Array.isArray(xt.pendingReplies) && xt.pendingReplies.length > 0)
               || (Array.isArray(xt.pendingAgyDeliveries) && xt.pendingAgyDeliveries.length > 0);
             const isActive = Boolean(xt.awaitingReply) || ["running", "relaying", "waiting_for_desktop", "waiting_for_user"].includes(xt.status) || hasQueued;
             if (onlyActive && !isActive) continue;
 
-            xt.replyTarget = structuredClone(targetObj);
+            if (matchesOrigin) xt.desktopOriginReplyTarget = structuredClone(targetObj);
+            if (matchesCurrent || (!matchesOrigin && matchesPending)) xt.replyTarget = structuredClone(targetObj);
             xt.updatedAt = nowIso;
             reboundCodex.push({ codexThreadId: xt.codexThreadId || tid, title: xt.title, status: xt.status });
 
@@ -5748,6 +5907,7 @@ export function createBridgeController({
       case "codex_new_task": {
         const prompt = String(payload.prompt || "").trim();
         if (!prompt) throw new Error("prompt is required for codex_new_task");
+        const briefWarnings = codexBriefWarnings(prompt);
         const originKind = payload.originKind === "agy"
           ? "agy"
           : (payload.originKind === "codex" ? "codex" : "claude");
@@ -5818,6 +5978,7 @@ export function createBridgeController({
               modelCheck: modelCheckOn,
               observedModel: null,
               replyTarget,
+              desktopOriginReplyTarget: replyTarget,
               deliveryId,
               status: relayOnline ? "relaying" : "waiting_for_desktop",
               awaitingReply: true,
@@ -5854,6 +6015,7 @@ export function createBridgeController({
           });
 
           const relayWoken = wakeCodexRelayWaiter();
+          const stopHook = await checkDesktopStopHook(cwd);
           return {
             taskId,
             deliveryId,
@@ -5863,10 +6025,15 @@ export function createBridgeController({
             relayOnline,
             relayWoken,
             modelCheck: modelCheckOn,
+            stopHook,
+            ...(stopHook.trustStatus === "trusted" ? {} : {
+              warnings: ["未确认 Agent Baton Stop hook 已受信任：完成回报依赖 rollout 兜底，可能延迟约 1–2 分钟。请在 Codex 中信任此 hook。"],
+            }),
+            ...(briefWarnings.length ? { briefWarnings } : {}),
             status: relayOnline ? "relaying" : "waiting_for_desktop",
             hint: relayOnline
-              ? "Dispatched to Codex Desktop Relay. The newly created Codex Desktop thread will report back automatically via Stop hook."
-              : "Codex Desktop Relay is offline (never downgraded to exec because desktop capabilities or desktop_relay mode was requested). Open a Codex Desktop chat tab and type $baton-relay in the chat box to claim this queued task.",
+              ? "Dispatched to Codex Desktop Relay. The native thread reports back via Stop hook or rollout fallback."
+              : "Codex Desktop Relay is offline. Broker kept the requested Desktop dispatch mode. Open a Codex Desktop chat tab and type $baton-relay to claim this queued task.",
           };
         }
 
@@ -5983,6 +6150,7 @@ export function createBridgeController({
           reasoningEffort,
           serviceTier,
           modelCheck: modelCheckOn,
+          ...(briefWarnings.length ? { briefWarnings } : {}),
           attachmentsCount: attachments.length,
           status: earlyStop?.outcome || "running",
           earlyStop,
@@ -6048,6 +6216,10 @@ export function createBridgeController({
               cur.turnStartedAt = Date.now();
               cur.awaitingReply = waitForReply;
               cur.pauseNextStop = false;
+              if (cur.mode === "desktop_relay" && !Object.hasOwn(cur, "desktopOriginReplyTarget")) {
+                cur.desktopOriginReplyTarget = cur.replyTarget ?? null;
+              }
+              cur.codexSendDeliveryId = null;
               cur.status = effectiveMode === "desktop_relay" ? (isCodexRelayOnline() ? "relaying" : "waiting_for_desktop") : "running";
               cur.lastError = null;
               if (replyTarget) cur.replyTarget = structuredClone(replyTarget);
@@ -6071,6 +6243,7 @@ export function createBridgeController({
               modelCheck: modelCheckOn,
               observedModel: meta?.model || null,
               replyTarget,
+              ...(effectiveMode === "desktop_relay" ? { desktopOriginReplyTarget: replyTarget } : {}),
               status: effectiveMode === "desktop_relay" ? (isCodexRelayOnline() ? "relaying" : "waiting_for_desktop") : "running",
               awaitingReply: waitForReply,
               pauseNextStop: false,
@@ -6106,6 +6279,8 @@ export function createBridgeController({
             const deliveryId = crypto.randomUUID();
             const relayOnline = isCodexRelayOnline();
             await store.mutate((draft) => {
+              const current = draft.codexTasks[codexThreadId];
+              if (current?.turnSeq === reservation.turnSeq) current.codexSendDeliveryId = deliveryId;
               draft.codexRelayJobs[deliveryId] = {
                 deliveryId,
                 type: "send_message",
@@ -6229,16 +6404,20 @@ export function createBridgeController({
         });
         if (!codexThreadId && !taskId) {
           const listed = store.listCodexTasks({ limit: Number(payload.limit) || 20 });
-          // One backward scan of the gateway log fills in served model/effort for tasks that predate this field.
-          const missing = listed.filter((t) => !t.observedEffort && t.codexThreadId);
+          // Running turns don't update the ledger for each request; their usage window stays open.
+          const activeTurn = (t) => t.status === "running" || t.awaitingReply;
+          const needsUsage = listed.filter((t) => t.codexThreadId && (!t.observedEffort || activeTurn(t)));
+          const since = (t) => activeTurn(t) ? (t.turnStartedAt ?? toMs(t.createdAt)) : toMs(t.createdAt);
           let servedById = new Map();
-          if (missing.length > 0) {
+          if (needsUsage.length > 0) {
             try {
-              const scan = lookupServedUsage(missing.map((t) => ({ id: t.codexThreadId, sinceMs: toMs(t.createdAt) })));
+              const scan = lookupServedUsage(needsUsage.map((t) => ({ id: t.codexThreadId, sinceMs: since(t) })));
               if (scan?.available) {
-                servedById = new Map(missing.map((t) => [
+                servedById = new Map(needsUsage.map((t) => [
                   t.codexThreadId,
-                  summarizeServedEntries(scan.entries.get(t.codexThreadId) || [], { sinceMs: toMs(t.createdAt), untilMs: toMs(t.updatedAt) }),
+                  summarizeServedEntries(entriesForApp(scan.entries.get(t.codexThreadId) || [], "codex"), {
+                    sinceMs: since(t), untilMs: activeTurn(t) ? null : toMs(t.updatedAt),
+                  }),
                 ]));
               }
             } catch (err) {
@@ -6247,22 +6426,25 @@ export function createBridgeController({
           }
           return {
             codexRelayOnline: isCodexRelayOnline(),
+            stopHook: codexHookCache?.result ?? null,
             tasks: listed.map((t) => {
-              const s = servedById.get(t.codexThreadId);
+              const observed = servedById.get(t.codexThreadId)?.primary;
+              const useCurrent = activeTurn(t) && observed;
               return {
                 taskId: t.taskId,
                 codexThreadId: t.codexThreadId,
                 title: t.title,
                 mode: t.mode,
                 requires: t.requires || [],
+                codexProjectPath: t.codexProjectPath || null,
                 status: t.status,
                 awaitingReply: Boolean(t.awaitingReply),
                 waitingReason: t.waitingReason || null,
                 turnSeq: t.turnSeq || 1,
                 requestedModel: t.requestedModel || null,
                 requestedEffort: t.reasoningEffort || null,
-                observedModel: t.observedModel || s?.primary?.served || null,
-                observedEffort: t.observedEffort || s?.primary?.effort || null,
+                observedModel: useCurrent ? observed.served : (t.observedModel || observed?.served || null),
+                observedEffort: useCurrent ? observed.effort : (t.observedEffort || observed?.effort || null),
                 modelCheck: t.lastModelCheck?.verdict || null,
                 updatedAt: t.updatedAt,
               };
@@ -6497,14 +6679,22 @@ export function createBridgeController({
             }
           }
         }
-        const waitSec = payload.waitSec === undefined ? 240 : Math.max(0, Math.min(Number(payload.waitSec) || 0, 240));
+        if (relayThreadId && relayThreadId !== codexRelayThreadId) codexRelayConsecutiveEmpty = 0;
+        const waitSec = codexRelayWaitSeconds(payload.waitSec, relayThreadId ? codexRelayConsecutiveEmpty : 0);
         const maxJobs = Math.max(1, Math.min(Number(payload.maxJobs) || 5, 20));
         codexRelayLastSeenAt = Date.now();
         if (relayThreadId) codexRelayThreadId = relayThreadId;
+        const received = (jobs, timedOut) => {
+          if (relayThreadId && relayThreadId === codexRelayThreadId) {
+            if (jobs.length) codexRelayConsecutiveEmpty = 0;
+            else if (waitSec > 10) codexRelayConsecutiveEmpty = Math.min(2, codexRelayConsecutiveEmpty + 1);
+          }
+          return { relayOnline: true, jobs, timedOut };
+        };
 
         const immediate = await claimPendingRelayJobs({ maxJobs, relayThreadId });
         if (immediate.length > 0 || waitSec <= 0) {
-          return { relayOnline: true, jobs: immediate, timedOut: false };
+          return received(immediate, false);
         }
 
         return await new Promise((resolve) => {
@@ -6524,7 +6714,7 @@ export function createBridgeController({
               codexRelayLastSeenAt = Date.now();
               try {
                 const jobs = await claimPendingRelayJobs({ maxJobs, relayThreadId });
-                resolve({ relayOnline: true, jobs, timedOut: false });
+                resolve(received(jobs, false));
               } catch (err) {
                 resolve({ relayOnline: true, jobs: [], error: err?.message || String(err) });
               }
@@ -6544,6 +6734,7 @@ export function createBridgeController({
             if (!relayThreadId || codexRelayThreadId === relayThreadId) {
               codexRelayLastSeenAt = 0;
               codexRelayThreadId = null;
+              codexRelayConsecutiveEmpty = 0;
             }
             resolve({ relayOnline: false, jobs: [], disconnected: true });
           };
@@ -6560,7 +6751,7 @@ export function createBridgeController({
             cleanupAbort();
             codexRelayWaiters.delete(waiter);
             codexRelayLastSeenAt = Date.now();
-            resolve({ relayOnline: true, jobs: [], timedOut: true });
+            resolve(received([], true));
           }, waitSec * 1000);
           codexRelayWaiters.add(waiter);
 
@@ -6582,6 +6773,7 @@ export function createBridgeController({
         const retry = Boolean(payload.retry);
         const callerRelayThreadId = payload.relayThreadId ? String(payload.relayThreadId).trim() : null;
         const codexThreadId = payload.codexThreadId ? String(payload.codexThreadId).trim() : null;
+        const codexProjectPath = typeof payload.codexProjectPath === "string" ? payload.codexProjectPath.trim() : null;
         const errorText = payload.error ? String(payload.error).trim() : null;
         codexRelayLastSeenAt = Date.now();
 
@@ -6631,6 +6823,7 @@ export function createBridgeController({
               if (pendingTask) {
                 delete draft.codexTasks[job.taskId];
                 pendingTask.codexThreadId = codexThreadId;
+                if (codexProjectPath) pendingTask.codexProjectPath = codexProjectPath;
                 pendingTask.status = "running";
                 pendingTask.awaitingReply = true;
                 pendingTask.updatedAt = nowIso;
@@ -6675,6 +6868,10 @@ export function createBridgeController({
           }
           job.status = "error";
           job.error = errorText || "deliver_reply_failed";
+          if (job.sourceKind === "codex") {
+            const task = draft.codexTasks[job.sourceId];
+            if (task?.lastReplyId === deliveryId) task.lastDeliveryError = job.error;
+          }
           job.completedAt = nowIso;
           job.updatedAt = nowIso;
           return { type: job.type, ok: false, deliveryId, error: job.error };

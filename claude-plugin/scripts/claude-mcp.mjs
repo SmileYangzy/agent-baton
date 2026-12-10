@@ -555,7 +555,7 @@ if (isDirectRun) {
       },
       {
         name: "codex_new_task",
-        description: "Dispatch a task from Claude Desktop to Codex. Capability-based routing (mode='auto'): plain code/text tasks launch persistent `codex exec --json` (creates a real resumable thread); tasks declaring requires=['iab'|'chrome'|'desktop_control'|'human_takeover'] or mode='desktop_relay' route strictly to the Codex Desktop Relay tab so the spawned Codex Desktop thread inherits Electron's native built-in browser / Computer Use access (never downgraded to exec).",
+        description: "Dispatch a task from Claude Desktop to Codex. Auto mode prefers the Codex Desktop Relay, otherwise dispatches plain tasks with persistent `codex exec --json`. Desktop mode or requires=['iab'|'chrome'|'desktop_control'|'human_takeover'] keeps dispatch on the native Desktop path and queues jobs while Relay is offline. This dispatch choice does not restrict the spawned thread's shell/exec tools.",
         inputSchema: {
           type: "object",
           properties: {

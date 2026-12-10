@@ -143,6 +143,50 @@ test("B: rollout recovers lost initial and native turns, not echo turns; hook an
   assert.equal(f.store.getCodexTask(TID).status, "error");
 });
 
+test("B: a later healthy Stop waits for the missing first completion without losing its source", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  const start = f.store.getCodexTask(TID).turnStartedAt;
+  f.begin("lost-first", start + 1, "app_tool_create_thread");
+  f.end("lost-first", start + 1, start + 2000, "first reply");
+  fs.appendFileSync(f.rolloutPath, `${JSON.stringify({ type: "response_item", payload: "x".repeat(6_500_000) })}\n`);
+  f.begin("later-hook", start + 3000);
+  const pending = await f.stop("later-hook", "healthy Stop reply");
+  assert.equal(pending.reason, "earlier_codex_turn_pending");
+  f.advanceTo(start + 61_000);
+  assert.equal((await f.ctrl.runMaintenanceTick()).rolloutReconciled, 0);
+  assert.equal(f.deliveries.length, 0);
+  f.advanceTo(start + 63_000);
+  assert.equal((await f.ctrl.runMaintenanceTick()).rolloutReconciled, 1);
+  assert.equal(f.deliveries.length, 2);
+  assert.match(f.deliveries[0].text, /first reply/);
+  assert.match(f.deliveries[0].text, /rollout.*Stop hook/);
+  assert.match(f.deliveries[1].text, /用户在 Codex 中续聊 · 第 2 轮/);
+  assert.match(f.deliveries[1].text, /healthy Stop reply/);
+  assert.doesNotMatch(f.deliveries[1].text, /rollout.*Stop hook/);
+});
+
+test("B: bounded rollout tail resumes across a partially written JSONL record", async (t) => {
+  const { readCodexRolloutTail } = await import("../shared/codex-relay.mjs");
+  const f = setup(t);
+  const from = Date.now();
+  const old = { timestamp: new Date(from).toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "outside-tail" } };
+  fs.writeFileSync(f.rolloutPath, `${JSON.stringify(old)}\n${"x".repeat(9_000_000)}\n`);
+  f.begin("recent", from + 1000);
+  const last = JSON.stringify({ timestamp: new Date(from + 2000).toISOString(), type: "event_msg",
+    payload: { type: "task_complete", turn_id: "recent", last_agent_message: "resumed" } });
+  fs.appendFileSync(f.rolloutPath, last.slice(0, 100));
+  const first = readCodexRolloutTail(f.rolloutPath);
+  assert.deepEqual([...first.turns.keys()], ["recent"]);
+  assert.equal(first.turns.get("recent").completedAt, undefined);
+  assert.equal(readCodexRolloutTail(f.rolloutPath, first), first);
+  fs.appendFileSync(f.rolloutPath, last.slice(100) + "\n");
+  const second = readCodexRolloutTail(f.rolloutPath, first);
+  assert.deepEqual([...second.turns.keys()], ["recent"]);
+  assert.equal(second.turns.get("recent").replyContent, "resumed");
+  assert.equal(second.turns.get("recent").trigger, "composer");
+});
+
 test("B: cross-end send gets one scoped reply; direct follow-up returns to original sender", async (t) => {
   const f = setup(t);
   await f.bind(await f.dispatch());
@@ -163,6 +207,11 @@ test("B: cross-end send gets one scoped reply; direct follow-up returns to origi
   assert.deepEqual(f.deliveries.map((d) => d.sid), [ORIGIN, SECOND_ORIGIN, ORIGIN]);
   assert.doesNotMatch(f.deliveries[1].text, /用户在 Codex 中续聊/);
   assert.match(f.deliveries[2].text, /用户在 Codex 中续聊 · 第 3 轮/);
+  const { reboundCodex } = await f.call("rebind_tasks", { fromClaudeSessionId: ORIGIN, toClaudeSessionId: SECOND_ORIGIN, onlyActive: false });
+  assert.equal(reboundCodex.length, 1);
+  f.begin("local-after-rebind", next + 72_000);
+  await f.stop("local-after-rebind", "local reply after transfer");
+  assert.equal(f.deliveries.at(-1).sid, SECOND_ORIGIN);
 });
 
 test("B: rollout skips stale turns, preserves takeover pause, and ignores inactive records", async (t) => {
@@ -211,7 +260,7 @@ test("C: relay reports the chosen project root without replacing the real task c
 
 test("D: brief lint quotes over-broad tool restrictions, not normal task boundaries", async (t) => {
   const f = setup(t);
-  for (const prompt of ["不能用 exec；只能用内置浏览器。", "请不要调用 shell、脚本或外部浏览器。", "禁止使用命令行、终端和 PowerShell，不要用 Edge。", "不可运行 `codex exec`。", "Do not use shell or external browsers."]) {
+  for (const prompt of ["不能用 exec；只能用内置浏览器。", "请不要调用 shell、脚本或外部浏览器。", "禁止使用命令行、终端和 PowerShell，不要用 Edge。", "不可运行 `codex exec`。", "不得在 Codex 线程里直接调用 exec。", "不要自行改用普通的外部浏览器。", "Do not use shell or external browsers."]) {
     const task = await f.dispatch({ prompt });
     assert.ok(task.briefWarnings?.some((w) => prompt.includes(w.sentence) && w.suggestion), prompt);
     assert.equal(task.status, "waiting_for_desktop");
@@ -237,6 +286,7 @@ test("E: smoke dispatch checks prerequisites, verifies nested cwd mapping and de
   const result = await runDesktopRelaySmoke({ ...options, bridge: async (action, payload) => {
     calls.push(action);
     if (action === "ping") return online(action);
+    if (action === "codex_task_status" && payload.codexThreadId === ORIGIN) return { found: true, task: null };
     if (action === "codex_new_task") {
       assert.equal(payload.mode, "desktop_relay");
       assert.equal(payload.originKind, "codex");
@@ -250,6 +300,26 @@ test("E: smoke dispatch checks prerequisites, verifies nested cwd mapping and de
   } });
   assert.equal(result.source, "rollout");
   assert.equal(polls, 2);
+});
+
+test("E: a completion receipt is recorded only after the Relay ACKs delivery", async (t) => {
+  const f = setup(t);
+  const { taskId, deliveryId } = await f.dispatch({ originKind: "codex", codexThreadId: ORIGIN, claudeSessionId: null });
+  await f.bind({ deliveryId });
+  const stop = await f.stop("smoke-turn", "BATON-DESKTOP-RELAY-OK");
+  assert.equal(stop.queued, true);
+  const status = () => f.call("codex_task_status", { taskId });
+  assert.equal((await status()).task.lastReplyDeliveredAt, null);
+  const { jobs } = await f.receive();
+  const [job] = jobs;
+  assert.equal(job.type, "deliver_reply");
+  assert.equal(job.targetThreadId, ORIGIN);
+  assert.match(job.messageText, /BATON-DESKTOP-RELAY-OK/);
+  await f.call("codex_relay_ack", { relayThreadId: RELAY, deliveryId: job.deliveryId });
+  const { task } = await status();
+  assert.ok(task.lastReplyDeliveredAt);
+  assert.equal(task.lastReplySource, "hook");
+  assert.deepEqual(task.pendingCodexDeliveries, []);
 });
 
 test("F: 97 desktop main requests beat title generation and count for model verification", () => {
@@ -287,4 +357,23 @@ test("G: relay receives use bounded adaptive waits and preserve the single-claim
   const skill = fs.readFileSync(path.join(ROOT, "codex-plugin/skills/baton-relay/SKILL.md"), "utf8");
   assert.match(skill, /低推理/);
   assert.match(skill, /wait_sec: 240/);
+});
+
+test("G: Broker extends the third consecutive empty Relay wait and resets on work", async (t) => {
+  const f = setup(t);
+  const actualSetTimeout = globalThis.setTimeout;
+  const waits = [];
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if ([5000, 60_000, 180_000].includes(ms)) {
+      waits.push(ms);
+      return actualSetTimeout(fn, 1, ...args);
+    }
+    return actualSetTimeout(fn, ms, ...args);
+  });
+  const wait = (waitSec) => f.call("codex_relay_receive", { relayThreadId: RELAY, waitSec });
+  for (const n of [60, 60, 60, 5]) assert.equal((await wait(n)).timedOut, true);
+  await f.dispatch();
+  assert.equal((await wait(60)).jobs.length, 1);
+  assert.equal((await wait(60)).timedOut, true);
+  assert.deepEqual(waits, [60_000, 60_000, 180_000, 5000, 60_000]);
 });

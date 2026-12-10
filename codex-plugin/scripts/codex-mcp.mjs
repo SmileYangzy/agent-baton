@@ -574,12 +574,14 @@ const toolDefs = [
     handler: async (args, ctx) => {
       const { codexThreadId } = resolveCodexOrigin({ codex_thread_id: args.relay_thread_id }, ctx);
       const waitSec = args.wait_sec === undefined ? 240 : args.wait_sec;
+      // Broker may extend continuous polls to 180 seconds after repeated empty returns.
+      const timeoutMs = Number(waitSec) <= 10 ? (Number(waitSec) + 20) * 1000 : 260_000;
       return await callBridge("codex_relay_receive", {
         relayThreadId: codexThreadId || null,
         waitSec,
         maxJobs: args.max_jobs,
         takeover: Boolean(args.takeover),
-      }, { timeoutMs: Math.max(20_000, (Number(waitSec) + 20) * 1000) });
+      }, { timeoutMs });
     },
   },
   {
@@ -591,6 +593,7 @@ const toolDefs = [
         delivery_id: { type: "string", description: "Job deliveryId from bridge_receive." },
         ok: { type: "boolean", description: "true if succeeded (default), false if failed." },
         codex_thread_id: { type: "string", description: "Required for create_thread when ok=true: the newly created Codex Desktop thread ID." },
+        codex_project_path: { type: "string", description: "Local Codex project path selected for a successful create_thread (may be an ancestor of the task cwd)." },
         error: { type: "string", description: "Error message when ok=false." },
         retry: { type: "boolean", description: "Optional: when ok=false on a needs_reconcile job confirmed not executed, re-queue for dispatch." },
         force_reconcile: { type: "boolean", description: "Optional: allow reconciling a needs_reconcile job from a replacement Relay tab." },
@@ -606,6 +609,7 @@ const toolDefs = [
         relayThreadId: codexThreadId || null,
         ok: args.ok !== false,
         codexThreadId: args.codex_thread_id,
+        codexProjectPath: args.codex_project_path,
         error: args.error,
         retry: Boolean(args.retry),
         forceReconcile: Boolean(args.force_reconcile),

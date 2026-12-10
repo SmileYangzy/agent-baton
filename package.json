@@ -32,7 +32,7 @@
     "win32"
   ],
   "scripts": {
-    "test": "node --test tests/bridge.test.mjs",
+    "test": "node --test tests/bridge.test.mjs tests/desktop-relay.test.mjs",
     "install-bridge": "pwsh -NoProfile -File ./install.ps1",
     "uninstall-bridge": "pwsh -NoProfile -File ./uninstall.ps1"
   }

@@ -61,7 +61,7 @@ Agent Baton 把这些都变成一次工具调用：当前对话里的助手负�
 | **原生对话** | 派给 Antigravity 的任务直接开成侧边栏对话。Claude 和 Codex 通过[中转标签](#开出侧边栏对话)开出侧边栏会话；没有中转标签时，以后台会话或 `codex exec` 线程运行，同样可以追问。 |
 | **背靠背评审团** | 把同一个问题并行发给两到三个模型家族。成员之间互相看不到草稿，全部完成后合并成一份报告。 |
 | **主控交接** | 一次调用把主控角色交给另一端。新主控会拿到交接文件、最近几轮对话、上一任的原始日志和整段对话的骨架，进行中的任务也会转给它。 |
-| **内置浏览器与 Computer Use** | 需要 Codex Desktop 内置浏览器、Chrome 或 Computer Use 的任务只派给 Codex Desktop，不会悄悄降级成 CLI。 |
+| **内置浏览器与 Computer Use** | Broker 将需要这些能力的任务派给 Codex 桌面端，不限制线程内的 shell 或浏览器工具。 |
 | **核实实际服务的模型** | Codex 和 Claude 的回报会对照派单模型、自报模型及 [Magpie](#配置) 网关记录。Antigravity 原生任务读取客户端元数据，实际模型与派单不同时提示。见[模型核对](#模型核对)。 |
 | **共享项目记忆** | 任意一端都能读取项目的 `HANDOFF*.md` 和 Claude 的 `MEMORY.md`。 |
 | **通知** | 长任务完成、对方提问或出错时，发送 Windows 通知和飞书消息。可选。 |
@@ -238,7 +238,7 @@ Claude Desktop 会让空闲的标签页休眠。发给休眠标签页的回报�
 
 Claude Desktop 和 Codex Desktop 都不允许外部程序直接开出侧边栏对话，但应用内部的标签页可以。因此 Agent Baton 在这两个应用里各使用一个常开的标签页作为中转。
 
-**Codex 中转标签**：在 Codex Desktop 新开一个聊天标签页，在底部输入框输入 `$baton-relay` 并发送，然后保持这个标签页打开。它会等待任务，并为每个任务开出一个原生线程。需要内置浏览器、Chrome 或 Computer Use 的任务（`requires: ["iab" | "chrome" | "desktop_control" | "human_takeover"]`）只会派到这里；中转标签不在线时，这类任务在队列中等待，不会退回到 CLI。中转标签还负责把回报推送给在别处发起任务的 Codex 线程。
+**Codex 中转标签**：在 Codex Desktop 新开一个聊天标签页，在底部输入框输入 `$baton-relay` 并发送，然后保持这个标签页打开。它会等待任务，并为每个任务开出一个原生线程。需要内置浏览器、Chrome 或 Computer Use 的任务（`requires: ["iab" | "chrome" | "desktop_control" | "human_takeover"]`）走桌面端派发；中转标签离线时留在队列。`requires` 声明最低所需能力，并不限制线程内的工具。工作目录是子目录时，Relay 会用已登记的最近上级本地项目创建线程。中转标签还负责把回报推送给在别处发起任务的 Codex 线程。
 
 **Claude 中转标签**：在一个专门留作中转的 Claude 标签页里说「把这个标签页设为 Agent Baton 中转标签」（即调用 `bridge_relay_tab`，`action: "set"`）。只要它开着，新的 Claude 任务都会经它创建。Claude Desktop 不允许标签页在由其他程序触发的那一轮里直接新建会话，所以中转标签会把新会话显示成一张**提议卡片，点一下即可启动**；会话启动后会自己绑定任务，结束时回报。10 分钟内没有人启动时，发起方会收到提示，可以改用后台模式重新派发。
 
