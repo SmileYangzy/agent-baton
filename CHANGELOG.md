@@ -2,6 +2,12 @@
 
 All notable changes to Agent Baton. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Review council models are configurable.** The default council line-up and Codex members without a model now read `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_COUNCIL_CODEX_MODEL` and `AGENT_BATON_DEFAULT_CODEX_MODEL`. Without them they use the bare model ids `claude-opus-5-5`, `gpt-6.2-astra` and `gpt-6.2-sol` instead of gateway-specific route names. Set the variables if your gateway needs its own names; see [docs/configuration.md](docs/configuration.md#review-council-models).
+- Tool descriptions, skills and tests use neutral model examples.
+
 ## [1.0.0] - 2026-12-09
 
 First public release.
@@ -27,4 +33,5 @@ First public release.
 - **A standalone broker.** It runs on a per-user named pipe, starts through WMI and gives every child process a clean environment. A maintenance pass runs every minute.
 - **Installer, uninstaller and tests.** 42 tests, run in CI on Windows with Node 20, 22 and 24.
 
+[Unreleased]: https://github.com/SmileYangzy/agent-baton/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/SmileYangzy/agent-baton/releases/tag/v1.0.0

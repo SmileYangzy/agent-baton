@@ -556,7 +556,7 @@ if (isDirectRun) {
             prompt: { type: "string", description: "Self-contained task prompt with absolute paths and clear acceptance criteria." },
             cwd: { type: "string", description: "Working directory for Codex." },
             title: { type: "string", description: "Short human-readable task title." },
-            model: { type: "string", description: "Optional model (e.g. 'pro-200/gpt-6.2-sol' or 'pro-200/gpt-6.2-astra')." },
+            model: { type: "string", description: "Optional model (e.g. 'gpt-6.2-sol' or 'gpt-6.2-astra'; add a provider prefix such as 'provider/gpt-6.2-sol' if your gateway needs one)." },
             reasoning_effort: { type: "string", description: "Optional reasoning effort (e.g. 'medium', 'high', 'xhigh')." },
             service_tier: { type: "string", enum: ["default", "priority"], description: "Codex speed tier. 'default' (standard; used when omitted, even if the Codex UI is set to Fast) or 'priority' (Codex Fast mode) — only when the user asks for Fast. Applies to exec runs; desktop_relay and queue runs follow the Codex Desktop's own speed setting." },
             sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"], description: "Sandbox mode for persistent exec tasks." },

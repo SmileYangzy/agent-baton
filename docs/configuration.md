@@ -26,6 +26,23 @@ Set them in your user environment (System Properties → Environment Variables) 
 | `AGENT_BATON_BRAIN_DIR` | `~/.gemini/antigravity/brain` | Antigravity conversation logs |
 | `AGENT_BATON_MAGPIE_USAGE_PATH` | `~/.config/magpie/usage.jsonl` | Usage log of the Magpie model gateway, read for the "served model" line in reports |
 | `AGENT_BATON_LARK_CLI` | `lark-cli` on `PATH` | `lark-cli` executable for Feishu notifications |
+| `AGENT_BATON_COUNCIL_CLAUDE_MODEL` | `claude-opus-5-5` | Model of the Claude reviewer (`opus`) in the default review council |
+| `AGENT_BATON_COUNCIL_CODEX_MODEL` | `gpt-6.2-astra` | Model of the Codex reviewer (`astra`) in the default review council |
+| `AGENT_BATON_DEFAULT_CODEX_MODEL` | `gpt-6.2-sol` | Model of a Codex council member that names no model |
+
+## Review council models
+
+When `council_start` gets no `members`, it uses a default line-up:
+
+| Started from | Members |
+|---|---|
+| Claude | `neon` (Antigravity, `gemini-4-neon-xhigh`) and `astra` (Codex, `AGENT_BATON_COUNCIL_CODEX_MODEL`, reasoning effort `medium`) |
+| Codex | `opus` (background Claude, `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, effort `xhigh`) and `neon` |
+| Antigravity | `opus` and `astra` |
+
+A Codex member you list without a `model` runs on `AGENT_BATON_DEFAULT_CODEX_MODEL` with reasoning effort `xhigh`.
+
+The built-in values are bare model ids. If Codex or Claude Code reaches its models through a gateway that expects its own route names, set the variables to those names, for example `AGENT_BATON_COUNCIL_CODEX_MODEL=provider/gpt-6.2-astra`. The variables apply to councils only: `codex_new_task` and `claude_new_task` without a `model` use the default configured in Codex or Claude Code. The broker reads them when it starts, so restart it after a change (`install.ps1` does this).
 
 ## Notifications
 

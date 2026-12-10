@@ -15,7 +15,7 @@ Use `council_start` from `agent-baton_baton` when you need independent, blind cr
    - Never leak another model's draft opinion into the brief.
 
 2. **Launch once with `council_start`**:
-   - Pass your current `conversation_id` (from `<user_information>`), `topic`, `prompt`, `cwd`, and optional `members` (default: `opus` via background Claude + `astra` via read-only Codex `pro-200/gpt-6.2-astra / medium`).
+   - Pass your current `conversation_id` (from `<user_information>`), `topic`, `prompt`, `cwd`, and optional `members` (default: `opus` via background Claude + `astra` via read-only Codex `gpt-6.2-astra / medium`; the broker takes these two models from `AGENT_BATON_COUNCIL_CLAUDE_MODEL` and `AGENT_BATON_COUNCIL_CODEX_MODEL` when they are set).
    - Stop after launching — do **not** poll in a loop.
 
 3. **Adjudicate on wakeup**:

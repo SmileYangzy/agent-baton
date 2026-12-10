@@ -187,7 +187,7 @@ Claude Desktop puts idle tabs to sleep. A reply for a sleeping tab waits in the 
 
 ### Review councils
 
-`council_start`, available in all three apps, sends the same question to several members at once, each in its own isolated conversation. When every member has answered, a single report comes back to you and is also saved to disk.
+`council_start`, available in all three apps, sends the same question to several members at once, each in its own isolated conversation. When every member has answered, a single report comes back to you and is also saved to disk. Without a `members` list it uses a default line-up whose models you can change with environment variables ([docs/configuration.md](docs/configuration.md#review-council-models)).
 
 ### Main-controller handoff
 
@@ -219,6 +219,7 @@ Most setups need no configuration. The settings people change most often:
 | `AGENT_BATON_MAGPIE_USAGE_PATH` | Usage log of the Magpie model gateway, read for the "served model" line (default `~/.config/magpie/usage.jsonl`); if the file doesn't exist the line is left out |
 | `AGENT_BATON_LARK_CLI` | Path to `lark-cli` for Feishu/Lark notifications |
 | `AGENT_BATON_NO_AUTOSTART=1` | Never let a plugin start the broker |
+| `AGENT_BATON_COUNCIL_CODEX_MODEL`, `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_DEFAULT_CODEX_MODEL` | Models of the default review council (defaults `gpt-6.2-astra`, `claude-opus-5-5`, `gpt-6.2-sol`); set them when your gateway expects its own route names |
 
 Every variable, the notification settings and the files in the state folder are described in [docs/configuration.md](docs/configuration.md).
 

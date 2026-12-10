@@ -19,6 +19,32 @@ export const BRIDGE_BUILD = "1.0.0";
 export const DEFAULT_MODEL = "gemini-4-neon-xhigh";
 export const MAX_IPC_BYTES = 4 * 1024 * 1024;
 
+// Models the review council picks when the caller leaves them out. The built-in values are bare model ids; set the
+// variables to route through a gateway (for example with a provider prefix such as "provider/gpt-6.2-sol").
+export const FALLBACK_CODEX_MODEL = "gpt-6.2-sol";
+export const FALLBACK_COUNCIL_CODEX_MODEL = "gpt-6.2-astra";
+export const FALLBACK_COUNCIL_CLAUDE_MODEL = "claude-opus-5-5";
+
+function readModelEnv(env, name, fallback) {
+  const value = typeof env?.[name] === "string" ? env[name].trim() : "";
+  return value || fallback;
+}
+
+// Codex council member that names no model.
+export function getDefaultCodexModel(env = process.env) {
+  return readModelEnv(env, "AGENT_BATON_DEFAULT_CODEX_MODEL", FALLBACK_CODEX_MODEL);
+}
+
+// Codex reviewer ("astra") in the default council line-up.
+export function getCouncilCodexModel(env = process.env) {
+  return readModelEnv(env, "AGENT_BATON_COUNCIL_CODEX_MODEL", FALLBACK_COUNCIL_CODEX_MODEL);
+}
+
+// Claude reviewer ("opus") in the default council line-up.
+export function getCouncilClaudeModel(env = process.env) {
+  return readModelEnv(env, "AGENT_BATON_COUNCIL_CLAUDE_MODEL", FALLBACK_COUNCIL_CLAUDE_MODEL);
+}
+
 export function getHomeDir(env = process.env) {
   return env.USERPROFILE || env.HOME || os.homedir();
 }
