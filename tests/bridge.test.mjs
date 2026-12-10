@@ -4397,8 +4397,12 @@ test("model check: the dispatch sentence, its off switch, and reading the reply'
     ["Gemini 4 Neon（gemini-4-neon-xhigh）。", "Gemini 4 Neon", "xhigh"],
     ["The dispatch asked for gpt-6.2-sol; I am running gpt-6.2-astra at high.", "gpt-6.2-astra", "high"],
     ["按要求，我运行的是 gpt-6.2-sol，推理等级 xhigh。", "gpt-6.2-sol", "xhigh"],
+    // What 实际 / actually names wins over an earlier 我是 that goes on to repeat the request.
+    ["我是 Codex，派单指定 GPT-6.2 Sol，但实际运行 GPT-6.2 Astra，推理等级 xhigh。", "GPT-6.2 Astra", "xhigh"],
     // Only the model name is kept from a reply, never a path or prefix written around it.
     ["我实际运行的是 D:/work/tools/gpt-6.2-sol，推理等级 xhigh。", "gpt-6.2-sol", "xhigh"],
+    ["我运行的是 gpt-6.2-sol.example-user。", "gpt-6.2-sol", null],
+    ["我在 C:\\Users\\gpt-6.2-sol.example-user\\tool.exe 下实际运行 GPT-6.2 Astra，推理等级 high。", "GPT-6.2 Astra", "high"],
   ]) {
     const got = parseSelfReport(reply);
     assert.deepEqual([got?.model, got?.effort], [model, effort], reply);
@@ -4406,6 +4410,9 @@ test("model check: the dispatch sentence, its off switch, and reading the reply'
   assert.equal(parseSelfReport("好的，开始工作。"), null);
   assert.equal(parseSelfReport("我无法核验自己的模型。派单要求 GPT-6.2 Sol。"), null, "a quoted request is not a self-report");
   assert.equal(parseSelfReport("用户要求我使用 GPT-6.2 Sol。"), null, "a request naming 我 is still a quoted request");
+  assert.equal(parseSelfReport("用户要求我实际使用 GPT-6.2 Sol。"), null, "so is one that says 实际");
+  assert.equal(parseSelfReport("The user asked me to actually use GPT-6.2 Sol."), null, "or actually");
+  assert.equal(parseSelfReport("工作目录是 C:\\Users\\gpt-6.2-sol.example-user\\repo。"), null, "a folder in a path is not a model");
   assert.equal(parseSelfReport(`${"背景说明。".repeat(70)}我运行的是 gpt-6.2-sol。`), null, "only the head of the reply counts");
 
   // One turn the gateway served at two efforts is not "consistent", even when the main record matches.
@@ -4528,15 +4535,23 @@ test("model check against real gateway records: consistent, inconsistent and no 
     const userTurnsOnly = await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] });
     assert.deepEqual(userTurnsOnly.modelCheck.selfReport, { model: "Gemini 4 Neon", effort: "xhigh" });
     assert.ok(!JSON.stringify(userTurnsOnly).includes("我实际运行的模型是") && !JSON.stringify(userTurnsOnly).includes("设计文档没有问题"));
-    // A result stored by an earlier build with reply wording in it is shown without that wording.
+    assert.equal(userTurnsOnly.modelCheck.line, agyReport.split("\n")[1], "the line shown later is the one the report carried");
+    // A result stored by an earlier build, with reply wording and a path in it, is shown without either.
     await ctrl.store.mutate((draft) => {
-      draft.tasks[agyCid].lastModelCheck.selfReport.sentence = "旧版保存的回复原句";
-      draft.tasks[agyCid].lastModelCheck.note = "旧版字段";
+      const stored = draft.tasks[agyCid].lastModelCheck;
+      stored.selfReport.sentence = "旧版保存的回复原句";
+      stored.selfReport.model = "C:/Users/旧版用户/tools/gemini-4-neon";
+      stored.line = stored.line.replace("Gemini 4 Neon", stored.selfReport.model);
+      stored.note = "旧版字段";
     });
     for (const res of [
       await ctrl.handleAction("read_agy_transcript", { conversationId: agyCid, roles: ["user"] }),
       await ctrl.handleAction("task_status", { conversationId: agyCid }),
-    ]) assert.ok(res.modelCheck && !JSON.stringify(res).includes("旧版"), JSON.stringify(res.modelCheck));
+    ]) {
+      assert.ok(res.modelCheck && !JSON.stringify(res).includes("旧版"), JSON.stringify(res.modelCheck));
+      assert.equal(res.modelCheck.selfReport.model, "gemini-4-neon");
+      assert.ok(res.modelCheck.line.includes("自报 gemini-4-neon / xhigh"), res.modelCheck.line);
+    }
     // A newer turn nobody waits for leaves no earlier result behind.
     await ctrl.handleAction("send_message", { conversationId: agyCid, prompt: "顺便记一下。", claudeSessionId: claudeOrigin, autoNotify: false });
     assert.equal((await ctrl.handleAction("task_status", { conversationId: agyCid })).modelCheck, null);
@@ -4789,6 +4804,76 @@ test("model check: only this turn's requests from this app count, results stay c
       ctrl.handleAction("send_message", { conversationId: agyCid, prompt: "第二条。", claudeSessionId: claudeOrigin }),
     ]);
     assert.deepEqual(agyPrompts.slice(-2), ["第一条。", "第二条。"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("model check: a follow-up that fails to send keeps a result that arrived while it was being sent", async () => {
+  const dir = tempDir("baton-model-check-rollback-");
+  const tp = path.join(dir, "transcript_full.jsonl");
+  const cid = "7d7d7d7d-0000-4000-8000-000000000031";
+  const tab = "2b2b2b2b-0000-4000-8000-000000000031";
+  const deliveries = [];
+  let nextStep = 1;
+  let clock = Date.now();
+  let duringSend = null;
+  fs.writeFileSync(tp, "", "utf8");
+  const appendStep = (content) => fs.appendFileSync(tp, JSON.stringify({ step_index: nextStep++, type: "PLANNER_RESPONSE", model: "gemini-4-neon-xhigh", content }) + "\n", "utf8");
+  const ctrl = createBridgeController({
+    env: { ...process.env, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "no-usage.jsonl"), AGENT_BATON_MODEL_CHECK: "" },
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    runAgentApi: async (args) => {
+      if (args[0] === "new-conversation") {
+        return { code: 0, timedOut: false, stdout: JSON.stringify({ response: { newConversation: { conversationId: cid } } }), stderr: "" };
+      }
+      if (args[0] === "send-message" && duringSend) {
+        const fn = duringSend;
+        duringSend = null;
+        return fn();
+      }
+      return { code: 0, timedOut: false, stdout: "", stderr: "" };
+    },
+    // The conversation is still busy with the queued follow-up, so each Stop settles one bridge turn.
+    callLs: async (method) => (method === "GetConversation" ? { conversation: { state: { runState: "RUN_STATE_RUNNING" } } } : {}),
+    deliverToClaude: async (sessionId, text, opts) => {
+      deliveries.push({ sessionId, text });
+      return { delivered: true, msgId: opts.msgId, sessionId };
+    },
+    listClaudeSessions: () => [],
+    findDesktopSuccessor: () => null,
+    findDesktopRecord: () => null,
+    listProjects: () => [{ id: "p-demo", name: "Demo", folders: [dir] }],
+    resolveTranscript: () => tp,
+    readTranscript: (p, o) => readTranscriptInfo(p, o),
+    sendSentinel: async () => ({}),
+    nowFn: () => clock,
+    maintenanceIntervalMs: 0,
+    log: () => {},
+  });
+  const stop = () => ctrl.handleAction("stop_event", { conversationId: cid, transcriptPath: tp, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  const storedSelfModel = () => ctrl.store.getTask(cid).lastModelCheck?.selfReport?.model;
+  try {
+    // Turn 2 is queued while turn 1 runs; turn 1's report then stores its result.
+    await ctrl.handleAction("new_task", { prompt: "复核设计。", cwd: dir, claudeSessionId: tab });
+    await ctrl.handleAction("send_message", { conversationId: cid, prompt: "补充一条。", claudeSessionId: tab });
+    clock += 60_000;
+    appendStep("我实际运行的是 Gemini 4 Neon，推理等级 xhigh。");
+    assert.equal((await stop()).delivered, true);
+    assert.equal(storedSelfModel(), "Gemini 4 Neon");
+
+    // Turn 3 is sent while turn 2 runs. Turn 2 reports during that send, then the send fails: turn 2's result stays
+    // instead of turn 1's coming back.
+    duringSend = async () => {
+      clock += 60_000;
+      appendStep("我实际运行的是 Gemini 4 Argon，推理等级 high。");
+      assert.equal((await stop()).delivered, true);
+      return { code: 1, timedOut: false, stdout: "", stderr: "send refused" };
+    };
+    await assert.rejects(ctrl.handleAction("send_message", { conversationId: cid, prompt: "再补一条。", claudeSessionId: tab }), /send refused/);
+    assert.match(deliveries.at(-1).text.split("\n")[1], /自报 Gemini 4 Argon \/ high/);
+    assert.equal(storedSelfModel(), "Gemini 4 Argon");
+    assert.equal((await ctrl.handleAction("task_status", { conversationId: cid })).modelCheck.selfReport.model, "Gemini 4 Argon");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

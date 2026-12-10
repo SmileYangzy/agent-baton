@@ -139,22 +139,29 @@ function wordsOf(text) {
 }
 
 // The model name inside a word, starting at its model word: no route or path before it ("provider/", "C:/…/"),
-// no vendor prefix ("…anthropic.") and no context tag ("[1m]"). Only this part of a reply is kept.
+// no vendor prefix ("…anthropic.") and no context tag ("[1m]"). A dot only continues a name between digits ("6.2");
+// after letters it starts a file or host name ("sol.example-user"), which is cut off. Only this part of a reply is kept.
 function modelPart(word) {
   let s = String(word).replace(/\[[^\]]*\]$/, "");
   const slash = s.lastIndexOf("/");
   if (slash >= 0) s = s.slice(slash + 1);
   for (const m of s.matchAll(/[A-Za-z0-9]+/g)) {
-    if (isFamilyToken(m[0].toLowerCase())) return s.slice(m.index);
+    if (isFamilyToken(m[0].toLowerCase())) {
+      s = s.slice(m.index);
+      break;
+    }
   }
-  return s;
+  const dot = /(?<!\d)\.|\.(?!\d)/.exec(s);
+  return (dot ? s.slice(0, dot.index) : s).replace(/[._-]+$/, "");
 }
 
+// Model names in a sentence. A folder in a Windows path ("C:\Users\<name>\…") is not one, whatever it is called.
 function findModelMentions(sentence) {
   const words = wordsOf(sentence);
   const mentions = [];
   for (let i = 0; i < words.length; i += 1) {
     if (!modelTokens(words[i].text).comparable) continue;
+    if (/^[._-]*\\/.test(sentence.slice(words[i].end))) continue;
     let text = modelPart(words[i].text);
     let end = words[i].end;
     let j = i + 1;
@@ -172,17 +179,25 @@ function findModelMentions(sentence) {
   return mentions;
 }
 
+// "实际 / actually": the model the speaker is really running, even when the same sentence first repeats the request
+// ("派单指定 X，但实际运行 Y"). Not when the request itself says it ("要求我实际使用 X", "asked me to actually use X").
+const ACTUAL_CUE = String.raw`(?<!(?:要求|让|叫|请|希望|要)我?)实际|(?<!\b(?:asked|told|wants?|requested)(?:\s+me)?\s+to\s+)actual`;
+const ACTUAL_CUE_RE = new RegExp(ACTUAL_CUE, "i");
 // Where the speaker starts talking about itself: "实际 / actually", "我运行 / 我是", "I'm / I am / running". Not a "我"
 // that the request names ("要求我使用 X", "让我用 X"): that is the dispatch being repeated.
-const SELF_CUE_RE = /实际|actual|(?<!要求|让|叫|请|希望|要)我(?:实际|当前|现在|正在|目前)?(?:运行|使用|跑|用|是|基于)|本模型|\bI\s+am\b|\bI'm\b|\bI\s+run|\brunning\b/i;
+const SELF_CUE_RE = new RegExp(
+  String.raw`${ACTUAL_CUE}|(?<!要求|让|叫|请|希望|要)我(?:实际|当前|现在|正在|目前)?(?:运行|使用|跑|用|是|基于)|本模型|\bI\s+am\b|\bI'm\b|\bI\s+run|\brunning\b`,
+  "i",
+);
 
-// The model being reported, not one being quoted: the first mention after where the speaker starts talking about
-// itself, else the first mention with a version number ("Codex, based on GPT-6.2 Sol" reports GPT-6.2 Sol), else the
-// first mention.
+// The model being reported, not one being quoted: the first mention after "实际 / actually", else the first mention
+// after where the speaker starts talking about itself, else the first mention with a version number ("Codex, based on
+// GPT-6.2 Sol" reports GPT-6.2 Sol), else the first mention.
 function pickMention(sentence, mentions) {
   if (mentions.length === 0) return null;
-  const marker = SELF_CUE_RE.exec(sentence);
-  if (marker) {
+  for (const cue of [ACTUAL_CUE_RE, SELF_CUE_RE]) {
+    const marker = cue.exec(sentence);
+    if (!marker) continue;
     const after = mentions.filter((m) => m.start >= marker.index);
     const pick = after.find((m) => m.hasDigit) || after[0];
     if (pick) return pick;
@@ -338,46 +353,56 @@ export function buildModelCheck({ requestedModel = null, requestedEffort = null,
   else if (compared === 0) verdict = "unverified";
   else verdict = "match";
 
-  const requestedText = requestedModel
-    ? pairText(requestedModel, requestedEffort)
-    : (requestedEffort ? `未指定模型 / ${requestedEffort}` : "未指定（用对方默认）");
-  const selfText = selfReport ? pairText(selfReport.model, selfReport.effort) : "未写明";
-  let gatewayText;
-  if (gateway.found) {
-    gatewayText = pairText(gateway.model, gateway.effort);
-    if (gateway.others.length > 0) {
-      gatewayText += `（另有 ${gateway.others.map((o) => `${pairText(o.model, o.effort)} ×${o.count}`).join("、")}）`;
-    }
-  } else {
-    gatewayText = `未核到（${GATEWAY_MISSING_NOTE[gateway.state]}）`;
-  }
-  const head = verdict === "mismatch" ? `${VERDICT_HEAD.mismatch}（${reasons.join("；")}）` : VERDICT_HEAD[verdict];
-  const line = `${head} — 派单指定 ${requestedText}，自报 ${selfText}，网关记录 ${gatewayText}`;
-
-  return {
+  const result = {
     verdict,
     reasons,
-    line,
+    line: null,
     requested: { model: requestedModel || null, effort: requestedEffort || null },
     selfReport,
     gateway: gateway.found
       ? { state: gateway.state, model: gateway.model, effort: gateway.effort, others: gateway.others, requests: gateway.requests }
       : { state: gateway.state },
   };
+  result.line = checkLine(result);
+  return result;
 }
 
-// What callers are shown of a stored result: the comparison only. Picking the fields also keeps out anything a
-// stored result may carry beyond them, such as reply wording kept by an earlier build.
+// The one-line summary, written from the comparison fields alone.
+function checkLine({ verdict, reasons, requested, selfReport, gateway }) {
+  if (!VERDICT_HEAD[verdict]) return null;
+  const requestedText = requested?.model
+    ? pairText(requested.model, requested.effort)
+    : (requested?.effort ? `未指定模型 / ${requested.effort}` : "未指定（用对方默认）");
+  const selfText = selfReport?.model ? pairText(selfReport.model, selfReport.effort) : "未写明";
+  let gatewayText;
+  if (gateway?.state === "found" && gateway.model) {
+    gatewayText = pairText(gateway.model, gateway.effort);
+    const others = Array.isArray(gateway.others) ? gateway.others : [];
+    if (others.length > 0) {
+      gatewayText += `（另有 ${others.map((o) => `${pairText(o.model, o.effort)} ×${o.count}`).join("、")}）`;
+    }
+  } else {
+    gatewayText = `未核到（${GATEWAY_MISSING_NOTE[gateway?.state] || GATEWAY_MISSING_NOTE.no_records}）`;
+  }
+  const head = verdict === "mismatch" ? `${VERDICT_HEAD.mismatch}（${(reasons || []).join("；")}）` : VERDICT_HEAD[verdict];
+  return `${head} — 派单指定 ${requestedText}，自报 ${selfText}，网关记录 ${gatewayText}`;
+}
+
+// What callers are shown of a stored result: the comparison only, with the line written again from it. The
+// self-reported model is read again as a model name and the effort as a known effort, so nothing else a stored result
+// may carry (reply wording or a path kept by an earlier build) reaches a caller.
 export function publicModelCheck(check) {
   if (!check || typeof check !== "object") return null;
   const pair = (o) => (o && typeof o === "object" ? { model: o.model ?? null, effort: o.effort ?? null } : null);
+  const self = check.selfReport && typeof check.selfReport === "object" ? check.selfReport : null;
+  const selfModel = self?.model ? findModelMentions(String(self.model))[0]?.text || null : null;
   const g = check.gateway && typeof check.gateway === "object" ? check.gateway : null;
-  return {
+  const out = {
     verdict: check.verdict ?? null,
     reasons: Array.isArray(check.reasons) ? check.reasons.map(String) : [],
-    line: typeof check.line === "string" ? check.line : null,
+    line: null,
     requested: pair(check.requested),
-    selfReport: pair(check.selfReport),
+    selfReport: selfModel ? { model: selfModel, effort: normalizeEffort(self.effort) } : null,
     gateway: g
       ? {
           state: g.state ?? null,
@@ -392,4 +417,6 @@ export function publicModelCheck(check) {
     turnSeq: Number.isInteger(check.turnSeq) ? check.turnSeq : null,
     checkedAt: typeof check.checkedAt === "string" ? check.checkedAt : null,
   };
+  out.line = checkLine(out);
+  return out;
 }

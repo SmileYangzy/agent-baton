@@ -195,7 +195,7 @@ Nothing is added when the brief already asks for this. Handoffs, council members
 When the reply comes back, the line under the report header compares three sources:
 
 - **派单指定**: the model and effort the dispatch asked for;
-- **自报**: what the first sentence of the reply names (a short opener such as "收到。" before it is fine);
+- **自报**: what the first sentence of the reply names (a short opener such as "收到。" before it is fine). Only the model name is kept, without a path or route around it. A sentence that only repeats the dispatch doesn't count, and when the sentence repeats it and then says what is actually running ("派单指定 X，但实际运行 Y"), Y counts;
 - **网关记录**: with the Magpie gateway, the model and effort it logged for this turn. Requests are matched by the conversation's session id within the turn's time window, and only requests carrying the target app's client label (`codex`, `claude-desktop`, `claude`) or no label count; for Antigravity, which has no label of its own, requests labeled as Codex or Claude are left out.
 
 ```text
@@ -312,7 +312,7 @@ Only threads opened through the Codex relay tab follow the Fast setting of Codex
 npm test          # same as: node --test tests/bridge.test.mjs
 ```
 
-The test suite (47 tests) runs the broker against fake app clients in temporary state folders.
+The test suite (48 tests) runs the broker against fake app clients in temporary state folders.
 
 ```text
 broker/              Broker process and the controller that implements every action

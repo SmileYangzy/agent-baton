@@ -3270,7 +3270,8 @@ export function createBridgeController({
                 cur.lastError = prev.lastError;
                 cur.requestedModel = prev.requestedModel;
                 cur.modelCheck = prev.modelCheck;
-                if (prev.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
+                // A result a Stop stored while the send was in flight is newer than the one the send cleared.
+                if (prev.lastModelCheck && !cur.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
                 cur.autoNotify = prev.autoNotify;
                 cur.originClaude = prev.originClaude;
                 cur.replyTarget = prev.replyTarget;
@@ -4113,7 +4114,8 @@ export function createBridgeController({
                 cur.status = prev.status;
                 cur.awaitingReply = prev.awaitingReply;
                 cur.modelCheck = prev.modelCheck;
-                if (prev.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
+                // A result a Stop stored while the send was in flight is newer than the one the send cleared.
+                if (prev.lastModelCheck && !cur.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
                 cur.autoFollowupCount = prev.autoFollowupCount;
                 cur.updatedAt = new Date().toISOString();
               } else {
