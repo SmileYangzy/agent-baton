@@ -25,7 +25,7 @@ description: Dispatch tasks from Codex to Claude Desktop (Opus/Sonnet) or Antigr
 
 > `codex_thread_id` 会自动从 Codex MCP `_meta.threadId` 识别，无需手动填写。如果目标端完成时 Codex 桌面 Relay 未在线，用 `bridge_peek_pending()` + `bridge_ack_pending({ reply_ids })` 拉取回报。
 
-> 模型核对：派单时任务书末尾会自动请对方在回复第一句写出实际运行的模型名和推理等级；回报第二行把自报、派单指定和网关记录放在一起比（`✅ 一致` / `⚠️ 不一致（…）` / `❔ 未核到网关记录` / `ℹ️ 无从比对`）。看到 ⚠️ 先告诉用户实际是哪个模型在答，再决定用不用这份结果。只有回复第一行必须是机器可读格式时才传 `model_check: false`。
+> Claude 任务的模型核对：派单时任务书末尾会自动请对方在回复第一句写出实际运行的模型名和推理等级；回报第二行把自报、派单指定和网关记录放在一起比（`✅ 一致` / `⚠️ 不一致（…）` / `❔ 未核到网关记录` / `ℹ️ 无从比对`）。看到 ⚠️ 先告诉用户实际是哪个模型在答，再决定用不用这份结果。只有回复第一行必须是机器可读格式时才传 `model_check: false`。Antigravity 原生任务不要求自报，也不查网关；实际模型与派单模型不同时，回报会按 Antigravity 元数据提示。
 
 ## 2. 读取跨端共享项目记忆
 

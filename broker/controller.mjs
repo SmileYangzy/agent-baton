@@ -280,7 +280,7 @@ function parseNewConversationId(stdout) {
   return m ? m[0] : null;
 }
 
-function formatStopMessage(task, { outcome, reason, errorText, replyContent, observedModel, transcriptPath, replyId, modelCheck = null }) {
+function formatStopMessage(task, { outcome, reason, errorText, replyContent, observedModel, transcriptPath, replyId }) {
   const statusLabel = {
     completed: "本轮结束",
     canceled: "已被用户取消",
@@ -289,7 +289,6 @@ function formatStopMessage(task, { outcome, reason, errorText, replyContent, obs
 
   const lines = [
     `[Antigravity 任务回报${turnRoundTag(task.turnSeq, "本会话")}] ${statusLabel}`,
-    ...(modelCheck?.line ? [modelCheck.line] : []),
     `- 标题: ${labelTurnTitle(task.title, task.turnSeq)}`,
     `- 会话ID: ${task.conversationId}`,
     `- 项目: ${task.projectName || task.projectId || "(默认)"}`,
@@ -974,8 +973,7 @@ export function createBridgeController({
     }
   }
 
-  // Requests another client sent under the same session id are not this app's turn. An app without a label of its own
-  // (Antigravity) leaves out what the other apps sent.
+  // Requests another client sent under the same session id are not this app's turn.
   function entriesForApp(entries, agentKind) {
     if (!agentKind) return entries;
     const own = GATEWAY_AGENT_LABELS[agentKind] || null;
@@ -2040,15 +2038,6 @@ export function createBridgeController({
       ? decisionTask.bridgeTurnsOutstanding
       : ((decisionTask.status === "running" || decisionTask.status === "waiting_idle") ? 1 : 0);
     const settlesAllBridgeTurns = fullyIdle && await stopSettlesAllBridgeTurns(conversationId, decisionTask);
-    // Gateway record for the model check (looked up before entering the store lock). Antigravity's own traffic does
-    // not normally pass the gateway, so this usually finds nothing and the check says so.
-    const agyServed = decisionTask.modelCheck === true && !isCanceled && !isAbnormal
-      ? lookupServedSummary(conversationId, {
-          sinceMs: typeof decisionTask.turnStartedAt === "number" ? decisionTask.turnStartedAt : toMs(decisionTask.createdAt),
-          untilMs: Date.now(),
-          agentKind: "agy",
-        })
-      : undefined;
 
     // Perform atomic dedupe check + reply enqueue inside a single serialized store mutation.
     const commit = await store.mutate((draft) => {
@@ -2177,9 +2166,6 @@ export function createBridgeController({
       }
 
       const replyId = crypto.randomUUID();
-      const modelCheck = modelCheckFor(t, { outcome, replyContent, served: agyServed });
-      if (modelCheck) t.lastModelCheck = modelCheck;
-      else delete t.lastModelCheck;
       const messageText = formatStopMessage(t, {
         outcome,
         reason: reason || "NO_TOOL_CALL",
@@ -2188,7 +2174,6 @@ export function createBridgeController({
         observedModel,
         transcriptPath: effectiveTp,
         replyId,
-        modelCheck,
       });
 
       const nowIso = new Date().toISOString();
@@ -2989,13 +2974,9 @@ export function createBridgeController({
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
         const briefText = attBlock ? `${promptBody}\n\n${attBlock}` : promptBody;
-        // Worker dispatches ask for the running model in the reply's first sentence; handoffs and council members don't.
-        const modelCheckOn = !handoffIntent.handoff && !payload._councilId && payload.autoNotify !== false
-          && resolveModelCheck(payload.modelCheck, env);
-        const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
 
         const targetProjectId = matched?.id || agyAdapter?.projectId || env.ANTIGRAVITY_PROJECT_ID || null;
-        const args = ["new-conversation", `--model=${model}`, `--title=${title}`, "--", fullPrompt];
+        const args = ["new-conversation", `--model=${model}`, `--title=${title}`, "--", briefText];
 
         inFlightCreates += 1;
         let conversationId = null;
@@ -3024,7 +3005,6 @@ export function createBridgeController({
             requestedModel: model,
             observedModel: null,
             autoNotify,
-            modelCheck: modelCheckOn,
             ...(payload._councilId ? { councilId: String(payload._councilId), councilMemberName: String(payload._councilMemberName || "") } : {}),
             ...(attachments.length > 0 ? { attachments: attachments.map((a) => ({ path: a.path, kind: a.kind, sizeLabel: a.sizeLabel })) } : {}),
             originClaude: isCodexOrigin
@@ -3099,7 +3079,6 @@ export function createBridgeController({
           projectName: matched?.name || null,
           requestedModel: model,
           autoNotify: payload.autoNotify !== false,
-          modelCheck: modelCheckOn,
           attachmentsCount: attachments.length,
           status: earlyStop?.outcome || "running",
           earlyStop,
@@ -3117,11 +3096,6 @@ export function createBridgeController({
         const briefText = attBlock ? `${prompt}\n\n${attBlock}` : prompt;
 
         return await withConversationSendLock(conversationId, async () => {
-          // Only a turn whose reply comes back to the sender can be checked. Read under the send lock, after any
-          // earlier send to this conversation has settled its own auto_notify.
-          const willReport = typeof payload.autoNotify === "boolean" ? payload.autoNotify : store.getTask(conversationId)?.autoNotify !== false;
-          const modelCheckOn = willReport && resolveModelCheck(payload.modelCheck, env);
-          const fullPrompt = modelCheckOn ? appendModelCheckInstruction(briefText).text : briefText;
           const isAutoFollowup = Boolean(payload.isAutoFollowup);
           const model = payload.model ? String(payload.model).trim() : null;
           const now = new Date().toISOString();
@@ -3157,8 +3131,6 @@ export function createBridgeController({
               cur.lastError = null;
               if (resolvedTp) cur.transcriptPath = resolvedTp;
               if (model) cur.requestedModel = model;
-              cur.modelCheck = modelCheckOn;
-              delete cur.lastModelCheck;
               if (typeof payload.autoNotify === "boolean") cur.autoNotify = payload.autoNotify;
               if (payload.codexThreadId && (payload.originKind === "codex" || !payload.claudeSessionId)) {
                 cur.originCodex = {
@@ -3203,7 +3175,6 @@ export function createBridgeController({
                 requestedModel: model || DEFAULT_MODEL,
                 observedModel: null,
                 autoNotify: payload.autoNotify !== false,
-                modelCheck: modelCheckOn,
                 originClaude: isCodexOrigin
                   ? null
                   : {
@@ -3272,9 +3243,6 @@ export function createBridgeController({
                 cur.terminationReason = prev.terminationReason;
                 cur.lastError = prev.lastError;
                 cur.requestedModel = prev.requestedModel;
-                cur.modelCheck = prev.modelCheck;
-                // A result a Stop stored while the send was in flight is newer than the one the send cleared.
-                if (prev.lastModelCheck && !cur.lastModelCheck) cur.lastModelCheck = prev.lastModelCheck;
                 cur.autoNotify = prev.autoNotify;
                 cur.originClaude = prev.originClaude;
                 cur.replyTarget = prev.replyTarget;
@@ -3289,7 +3257,7 @@ export function createBridgeController({
 
           const args = ["send-message", "--as-user"];
           if (model) args.push(`--model=${model}`);
-          args.push("--", conversationId, fullPrompt);
+          args.push("--", conversationId, briefText);
 
           let run;
           agySendsInFlight.set(conversationId, (agySendsInFlight.get(conversationId) || 0) + 1);
@@ -3319,7 +3287,6 @@ export function createBridgeController({
             status: latest?.status || "running",
             requestedModel: reservation.requestedModel,
             autoNotify: latest?.autoNotify !== false,
-            modelCheck: modelCheckOn,
             turnBaselineStepIndex: reservation.baselineStep,
           };
         });
@@ -3355,7 +3322,6 @@ export function createBridgeController({
           lastError: task.lastError,
           requestedModel: task.requestedModel,
           observedModel: info?.latestReply?.model || info?.lastModel || task.observedModel,
-          modelCheck: publicModelCheck(task.lastModelCheck),
           originClaude: task.originClaude,
           autoFollowupCount: task.autoFollowupCount,
           maxAutoFollowups: task.maxAutoFollowups,
@@ -3541,7 +3507,6 @@ export function createBridgeController({
           conversationId,
           title: task?.title || null,
           transcriptPath: tp,
-          ...(task?.lastModelCheck ? { modelCheck: publicModelCheck(task.lastModelCheck) } : {}),
           totalTurns: parsed.totalTurns,
           turns: parsed.turns,
           ...paging,

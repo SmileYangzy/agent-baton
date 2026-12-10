@@ -136,7 +136,6 @@ if (isDirectRun) {
               items: { type: "string" },
               description: "Optional local file paths (PNG/JPG/PDF/logs/etc.) verified on disk and attached so Antigravity reads them directly with read_file.",
             },
-            model_check: MODEL_CHECK_PARAM,
             claude_session_id: {
               type: "string",
               description: "Originating Claude session UUID so replies return to this exact tab (recommended when invoking via agy-dispatch skill).",
@@ -180,7 +179,6 @@ if (isDirectRun) {
               items: { type: "string" },
               description: "Optional local file paths (PNG/JPG/PDF/logs/etc.) verified on disk and attached for Antigravity's read_file.",
             },
-            model_check: MODEL_CHECK_PARAM,
           },
           required: ["conversation_id", "prompt"],
         },
@@ -686,7 +684,6 @@ if (isDirectRun) {
           model: args.model || DEFAULT_MODEL,
           autoNotify: args.auto_notify !== false,
           ...(typeof args.handoff === "boolean" ? { handoff: args.handoff } : {}),
-          ...modelCheckArg(args),
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           claudeSessionId: caller.sessionId,
           claudeSessionName: caller.name,
@@ -705,7 +702,6 @@ if (isDirectRun) {
           isAutoFollowup: Boolean(args.is_auto_followup),
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           ...(typeof args.auto_notify === "boolean" ? { autoNotify: args.auto_notify } : {}),
-          ...modelCheckArg(args),
         }, { timeoutMs: 50_000 });
       },
 
