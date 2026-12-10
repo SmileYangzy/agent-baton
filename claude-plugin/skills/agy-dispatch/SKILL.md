@@ -24,7 +24,7 @@ Use the `baton` MCP tools to collaborate with Antigravity Desktop as an independ
 2. **Do NOT poll in a loop**:
    - Once `agy_new_task` returns a `conversationId`, stop and let the user know the task has been dispatched (citing the `conversationId` and title).
    - When Antigravity finishes, errors, or is canceled, its `Stop` hook automatically delivers the result (`[Antigravity 任务回报] 本轮结束`) back into this Claude session and wakes it up. If this tab is hibernated, the reply waits and is delivered about a minute after the tab wakes; if the tab was imported or switched models (new CLI session ID), the bridge follows it.
-   - The report's second line is the model check: the bridge asks the worker to state its running model and reasoning effort in its first sentence, and compares that with your dispatch and the gateway log (`✅ 一致`, `⚠️ 不一致（…）`, `❔ 未核到网关记录`, `ℹ️ 无从比对`). On ⚠️, tell the user which model actually answered before relying on the result. Pass `model_check: false` only when the reply's first line must stay machine-readable.
+   - The report uses Antigravity metadata for the actual model and warns if it differs from the requested model. Native turns do not ask for a self-report or check the gateway.
    - Only turns the bridge started are reported back; when the user chats with the Antigravity conversation directly, nothing is sent here (errors still raise a Toast/Feishu alert).
    - Replies whose tab never comes back (archived, deleted): `bridge_pending_replies` lists them, and `bridge_pending_replies({ claim: true })` hands them to this tab with their full text.
 

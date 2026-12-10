@@ -7,6 +7,8 @@ description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in b
 
 在 Claude 桌面端（当前会话 `${CLAUDE_SESSION_ID}`）下，可通过 `baton` MCP 直接调用 Codex（即便 Antigravity 桌面端关闭也完全可用）：
 
+在 Claude Desktop 中，GPT 子代理默认用原生会话：先调用 `start_session`，再切换模型；若新目录需要手动确认信任、当前轮由其他会话触发而无法启动原生会话，或任务需要只读沙箱隔离，则使用 `codex_new_task`。
+
 ## 1. 按能力自动路由（`codex_new_task`）
 
 - **需要 Codex 桌面端独有能力**（内置浏览器 `IAB`、本机 `Chrome`、桌面 `Computer Use` 或中途需要人工接管登录/验证码）：

@@ -62,7 +62,7 @@ Agent Baton turns each of these into a tool call. The assistant you are talking 
 | **Blind review councils** | Send one question to two or three model families in parallel. Members never see each other's drafts; you get a single report when all are done. |
 | **Main-controller handoff** | Hand the lead role to another app in one call. The new lead gets your handoff file, the recent turns, the previous lead's raw log and a skeleton of the whole conversation, and tasks in progress are re-homed to it. |
 | **Built-in browser and Computer Use** | Tasks that need Codex Desktop's built-in browser, Chrome or Computer Use go to Codex Desktop and are never silently downgraded to the CLI. |
-| **Which model really answered** | Every brief asks the receiving agent to name the model and reasoning effort it is running, and every report checks that answer against what you asked for and, with the [Magpie](#configuration) gateway, against the model that actually served the turn. See [Model check](#model-check). |
+| **Which model really answered** | Codex and Claude reports compare the requested, self-reported and [Magpie](#configuration) gateway models. Antigravity reports use native metadata and warn when the model differs from the request. See [Model check](#model-check). |
 | **Shared project memory** | Any app can read a project's `HANDOFF*.md` files and Claude's `MEMORY.md`. |
 | **Notifications** | Windows toasts and Feishu/Lark messages for long jobs, questions and errors. Optional. |
 | **One cleanup view** | List and archive finished conversations across all three apps at once. |
@@ -184,7 +184,7 @@ Report headers are currently in Chinese; see [Limitations](#limitations). Every 
 
 ### Model check
 
-A worker that runs a different model than the one you asked for is easy to miss: a gateway may route the request elsewhere, a short model name may map to the wrong model, or a scheduled run may start on a default. So each brief sent with `agy_new_task`, `agy_send_message`, `codex_new_task`, `codex_send_message`, `claude_new_task` or `claude_send_message` ends with one sentence asking the receiver to state, first thing in its reply, the model and reasoning effort it is actually running:
+A worker that runs a different model than the one you asked for is easy to miss: a gateway may route the request elsewhere, a short model name may map to the wrong model, or a scheduled run may start on a default. So each brief sent with `codex_new_task`, `codex_send_message`, `claude_new_task` or `claude_send_message` ends with one sentence asking the receiver to state, first thing in its reply, the model and reasoning effort it is actually running:
 
 ```text
 回复第一句请如实写出你实际运行的模型名和推理等级。
@@ -196,7 +196,7 @@ When the reply comes back, the line under the report header compares three sourc
 
 - **派单指定**: the model and effort the dispatch asked for;
 - **自报**: what the first sentence of the reply names (a short opener such as "收到。" before it is fine). Only the model name is kept, without a path or route around it. A sentence that only repeats the dispatch doesn't count, and when the sentence repeats it and then says what is actually running ("派单指定 X，但实际运行 Y"), Y counts;
-- **网关记录**: with the Magpie gateway, the model and effort it logged for this turn. Requests are matched by the conversation's session id within the turn's time window, and only requests carrying the target app's client label (`codex`, `claude-desktop`, `claude`) or no label count; for Antigravity, which has no label of its own, requests labeled as Codex or Claude are left out.
+- **网关记录**: with the Magpie gateway, the model and effort it logged for this turn. Requests are matched by the conversation's session id within the turn's time window, and only requests carrying the target app's client label (`codex`, `claude-desktop`, `claude`) or no label count.
 
 ```text
 [Codex 任务回报] 本轮结束
@@ -207,10 +207,12 @@ When the reply comes back, the line under the report header compares three sourc
 |---|---|
 | `✅ 模型核对：一致` | Everything that could be compared agrees |
 | `⚠️ 模型核对：不一致（…）` | Something differs; the parentheses name the pair, such as `网关≠派单` (the gateway served another model than the one you asked for) or `自报≠网关`, or say that the gateway served this turn with more than one model or effort |
-| `❔ 模型核对：未核到网关记录` | No gateway record for this turn: there is no Magpie log on this machine, or the app did not go through the gateway (Antigravity usually doesn't). The dispatch and the self-report are still compared |
+| `❔ 模型核对：未核到网关记录` | No gateway record for this turn: there is no Magpie log on this machine, or the app did not go through the gateway. The dispatch and the self-report are still compared |
 | `ℹ️ 模型核对：无从比对` | The gateway has a record, but there is nothing to hold it against: no recognizable model was requested and the reply names none |
 
-Names are compared word by word: `GPT-6.2 Sol`, `gpt-6.2-sol` and `provider/gpt-6.2-sol` agree, a short name such as `opus` agrees with `claude-opus-5-5`, and `gpt-6-astra` does not agree with `gpt-6.2-astra`. Models often know their family but not their exact version, so a self-report such as `GPT-6` agrees with `gpt-6.2-sol`; when the two disagree, trust the gateway record. The check never holds up or drops a reply. `agy_task_status`, `codex_task_status`, `claude_task_status` and the transcript readers return the same result as `modelCheck` (the model and effort only, never the reply's wording); `codex_task_status` redoes it if the gateway logged the turn after the report went out.
+Names are compared word by word: `GPT-6.2 Sol`, `gpt-6.2-sol` and `provider/gpt-6.2-sol` agree, a short name such as `opus` agrees with `claude-opus-5-5`, and `gpt-6-astra` does not agree with `gpt-6.2-astra`. Models often know their family but not their exact version, so a self-report such as `GPT-6` agrees with `gpt-6.2-sol`; when the two disagree, trust the gateway record. The check never holds up or drops a reply. `codex_task_status`, `claude_task_status` and their transcript readers return the same result as `modelCheck` (the model and effort only, never the reply's wording); `codex_task_status` redoes it if the gateway logged the turn after the report went out.
+
+**Native Antigravity turns** do not ask for a self-report or check the gateway. Their reports use Antigravity metadata for the actual model and warn if it differs from the request.
 
 **Turning it off.** Pass `model_check: false` on a single dispatch, for example when the first line of the reply must be machine-readable. To turn it off everywhere, set `AGENT_BATON_MODEL_CHECK=0` in your user environment and run `install.ps1` again so the broker restarts with it. A per-call `model_check: true` still turns it on for that call.
 

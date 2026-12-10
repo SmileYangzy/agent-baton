@@ -75,12 +75,14 @@ Settings live in `notify.json` in the state folder. Change them by asking the as
 
 ## Model check
 
-Briefs sent with `agy_new_task`, `agy_send_message`, `codex_new_task`, `codex_send_message`, `claude_new_task` and `claude_send_message` end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply, unless the brief already asks for that. Each report then carries one line under its header that compares the dispatch, that self-report and the gateway's record of the turn; the README's [Model check](../README.md#model-check) section explains the line.
+Briefs sent with `codex_new_task`, `codex_send_message`, `claude_new_task` and `claude_send_message` end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply, unless the brief already asks for that. Each report then carries one line under its header that compares the dispatch, that self-report and the gateway's record of the turn; the README's [Model check](../README.md#model-check) section explains the line.
 
 - `model_check: false` on a single call leaves the sentence and the line out for that turn; `true` turns them on even when `AGENT_BATON_MODEL_CHECK=0`.
 - Handoffs (`agy_handoff`, `handoff_to_claude`, or a dispatch the bridge treats as a handoff), council members and messages that expect no reply (`wait_for_reply: false`, `auto_notify: false`) never get the sentence.
-- The gateway record comes from `AGENT_BATON_MAGPIE_USAGE_PATH`: requests with the conversation's session id inside the turn's time window, counting only those labeled as the target app (`codex`, `claude-desktop`, `claude`) or unlabeled; for Antigravity, which has no label of its own, requests labeled as Codex or Claude are left out. Without the log, or when the turn has no requests in it, the line says so and the reply is delivered as usual.
+- The gateway record comes from `AGENT_BATON_MAGPIE_USAGE_PATH`: requests with the conversation's session id inside the turn's time window, counting only those labeled as the target app (`codex`, `claude-desktop`, `claude`) or unlabeled. Without the log, or when the turn has no requests in it, the line says so and the reply is delivered as usual.
 - The latest result is kept on the task (`lastModelCheck`) and returned by the status tools and the transcript readers as `modelCheck`, reduced to the verdict, the reasons, the line and the requested, self-reported and gateway model and effort; the reply's wording is never kept or returned. Sending the next turn clears it, and `codex_task_status` redoes it when the gateway logged the turn after the report went out.
+
+Native Antigravity turns skip this check. Their reports use Antigravity metadata and warn if the actual model differs from the request.
 
 ## Codex speed tier
 
