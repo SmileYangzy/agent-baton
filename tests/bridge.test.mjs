@@ -11,14 +11,20 @@ import net from "node:net";
 import {
   BRIDGE_BUILD,
   BRIDGE_VERSION,
+  FALLBACK_CODEX_MODEL,
+  FALLBACK_COUNCIL_CLAUDE_MODEL,
+  FALLBACK_COUNCIL_CODEX_MODEL,
   callBridge,
+  getCouncilClaudeModel,
+  getCouncilCodexModel,
+  getDefaultCodexModel,
   inspectClaudeWorkspaceTrust,
   matchAntigravityProject,
   readOrCreateControlSecret,
   readTranscriptInfo,
 } from "../shared/protocol.mjs";
 import { dispatchSentinelNotification, sendFeishuNotification } from "../shared/notify.mjs";
-import { codexExecSidecarPaths, launchPersistentCodexExec, readCodexExecOutcomeFromFiles, readCodexTranscriptTurns } from "../shared/codex-hygiene.mjs";
+import { codexExecSidecarPaths, launchPersistentCodexExec, readCodexExecOutcomeFromFiles, readCodexTranscriptTurns, runCodexCouncilMember } from "../shared/codex-hygiene.mjs";
 import {
   DEFAULT_WINDOWS_BRIDGE_PIPE,
   buildWindowsCommandLine,
@@ -1361,7 +1367,7 @@ test("back-to-back council_start orchestrates parallel agy + codex + claude memb
       attachments: [imgFile],
       members: [
         { name: "neon", kind: "agy", model: "gemini-4-neon-xhigh" },
-        { name: "astra", kind: "codex", model: "pro-200/gpt-6.2-astra", reasoningEffort: "medium" },
+        { name: "astra", kind: "codex", model: "provider/gpt-6.2-astra", reasoningEffort: "medium" },
         { name: "opus", kind: "claude", model: "opus" },
       ],
     });
@@ -1402,7 +1408,7 @@ test("back-to-back council_start orchestrates parallel agy + codex + claude memb
       topic: "Offline Council",
       prompt: "Quick check",
       cwd: dir,
-      members: [{ name: "astra", kind: "codex", model: "pro-200/gpt-6.2-sol" }],
+      members: [{ name: "astra", kind: "codex", model: "provider/gpt-6.2-sol" }],
     });
     releaseCodex();
     await new Promise((r) => setTimeout(r, 40));
@@ -1442,6 +1448,105 @@ test("back-to-back council_start orchestrates parallel agy + codex + claude memb
     assert.notEqual(cDup1.reportPath, cDup2.reportPath);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("council default models come from AGENT_BATON_* variables and fall back to bare model ids", async () => {
+  const MODEL_VARS = ["AGENT_BATON_DEFAULT_CODEX_MODEL", "AGENT_BATON_COUNCIL_CODEX_MODEL", "AGENT_BATON_COUNCIL_CLAUDE_MODEL"];
+  // The machine running the tests may set these variables itself; every case below states them explicitly.
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !MODEL_VARS.includes(k)));
+  const gatewayEnv = {
+    AGENT_BATON_DEFAULT_CODEX_MODEL: " gw/gpt-6.2-sol ",
+    AGENT_BATON_COUNCIL_CODEX_MODEL: "gw/gpt-6.2-astra",
+    AGENT_BATON_COUNCIL_CLAUDE_MODEL: "gw/claude-opus-5-5",
+  };
+
+  assert.equal(getDefaultCodexModel({}), FALLBACK_CODEX_MODEL);
+  assert.equal(getCouncilCodexModel({ AGENT_BATON_COUNCIL_CODEX_MODEL: "   " }), FALLBACK_COUNCIL_CODEX_MODEL);
+  assert.equal(getCouncilClaudeModel(gatewayEnv), "gw/claude-opus-5-5");
+  assert.equal(getDefaultCodexModel(gatewayEnv), "gw/gpt-6.2-sol");
+  for (const id of [FALLBACK_CODEX_MODEL, FALLBACK_COUNCIL_CODEX_MODEL, FALLBACK_COUNCIL_CLAUDE_MODEL]) {
+    assert.ok(!id.includes("/"), `built-in fallback should be a bare model id: ${id}`);
+  }
+
+  const runCouncils = async (modelEnv) => {
+    const dir = tempDir("agent-baton-council-models-");
+    const agyOrigin = "77777777-1111-4111-8111-111111111111";
+    const bgSid = "88888888-2222-4222-8222-222222222222";
+    const codexCalls = [];
+    const claudeCalls = [];
+    const ctrl = createBridgeController({
+      env: { ...baseEnv, ...modelEnv, AGENT_BATON_STATE_DIR: dir },
+      store: new TaskStore(path.join(dir, "tasks.json")),
+      spawnClaudeBg: async (opts) => {
+        claudeCalls.push(opts);
+        return { code: 0, timedOut: false, stdout: `backgrounded · ${bgSid.slice(0, 8)} · review`, stderr: "" };
+      },
+      runCodexMember: async (opts) => {
+        codexCalls.push(opts);
+        return { ok: true, outcome: "completed", error: null, output: "OK", observedModel: null, durationMs: 1 };
+      },
+      runAgentApi: async () => ({ code: 0, timedOut: false, stdout: "{}", stderr: "" }),
+      deliverToClaude: async (sid, text, opts) => ({ delivered: true, msgId: opts?.msgId, sessionId: sid }),
+      listClaudeSessions: () => [],
+      findClaudeSession: () => null,
+      listProjects: () => [],
+      resolveTranscript: () => null,
+      sendSentinel: async () => ({ toast: { skipped: true }, feishu: { skipped: true } }),
+      maintenanceIntervalMs: 0,
+      log: () => {},
+    });
+    try {
+      // From Antigravity the default line-up is one Claude reviewer and one Codex reviewer.
+      await ctrl.handleAction("council_start", { originKind: "agy", conversationId: agyOrigin, topic: "Defaults", prompt: "Check", cwd: dir });
+      // A Codex member that names no model.
+      await ctrl.handleAction("council_start", {
+        originKind: "agy", conversationId: agyOrigin, topic: "Bare member", prompt: "Check", cwd: dir,
+        members: [{ name: "plain", kind: "codex" }],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      return {
+        claude: claudeCalls.map((c) => [c.model, c.effort]),
+        codex: codexCalls.map((c) => [c.model, c.reasoningEffort]),
+      };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const configured = await runCouncils(gatewayEnv);
+  assert.deepEqual(configured.claude, [["gw/claude-opus-5-5", "xhigh"]]);
+  assert.deepEqual(configured.codex, [["gw/gpt-6.2-astra", "medium"], ["gw/gpt-6.2-sol", "xhigh"]]);
+
+  const unset = await runCouncils({});
+  assert.deepEqual(unset.claude, [[FALLBACK_COUNCIL_CLAUDE_MODEL, "xhigh"]]);
+  assert.deepEqual(unset.codex, [[FALLBACK_COUNCIL_CODEX_MODEL, "medium"], [FALLBACK_CODEX_MODEL, "xhigh"]]);
+
+  // runCodexCouncilMember called without a model passes the variable (or the fallback) to `codex exec -m`.
+  // A stand-in "codex" (node running a script named `exec` in the working folder) records its arguments.
+  const fakeDir = tempDir("agent-baton-fake-codex-");
+  try {
+    fs.writeFileSync(path.join(fakeDir, "exec"), [
+      "const a = process.argv.slice(2);",
+      "require('fs').writeFileSync(a[a.indexOf('-o') + 1], JSON.stringify(a));",
+    ].join("\n"), "utf8");
+    const argsFor = async (modelEnv, name) => {
+      const outputPath = path.join(fakeDir, `${name}.json`);
+      const res = await runCodexCouncilMember({
+        prompt: "Check",
+        cwd: fakeDir,
+        outputPath,
+        timeoutMs: 30_000,
+        env: { ...baseEnv, ...modelEnv, AGENT_BATON_CODEX_EXE: process.execPath },
+      });
+      assert.equal(res.ok, true, res.error || "");
+      const args = JSON.parse(res.output);
+      return args[args.indexOf("-m") + 1];
+    };
+    assert.equal(await argsFor(gatewayEnv, "configured"), "gw/gpt-6.2-sol");
+    assert.equal(await argsFor({}, "unset"), FALLBACK_CODEX_MODEL);
+  } finally {
+    fs.rmSync(fakeDir, { recursive: true, force: true });
   }
 });
 
@@ -2372,7 +2477,7 @@ test("handoff_to_claude (autoNotify=false), Desktop hibernation diagnostics, exc
       title: "P1 主控交接（Opus 5.5）",
       handoffFile: path.join(subProj, "HANDOFF_NOW.md"),
       summary: "Execute A/B/C/D.",
-      model: "yzy/claude-opus-5-5",
+      model: "provider/claude-opus-5-5",
       effort: "max",
       allowTrustedAncestorCwd: true,
     });
@@ -2424,7 +2529,7 @@ test("handoff_to_claude (autoNotify=false), Desktop hibernation diagnostics, exc
       cwd: workspaceRoot,
       mode: "desktop_relay",
       title: "P1 新主控（Opus 5.5 max）",
-      model: "yzy/claude-opus-5-5",
+      model: "provider/claude-opus-5-5",
       effort: "max",
       excludeRelaySessionIds: ["local_de96b756-dd67-4f9f-9887-3e4439d5ffa5"],
       summary: "Relay handoff test",
@@ -2626,16 +2731,16 @@ test("completion reports state the served model/effort from the Magpie usage log
   const now = Date.now();
   const min = 60_000;
   const iso = (ms) => new Date(ms).toISOString();
-  const usage = (o) => JSON.stringify({ route_id: 1, agent: "codex", provider: "pro-200", status: 200, ...o });
+  const usage = (o) => JSON.stringify({ route_id: 1, agent: "codex", provider: "provider", status: 200, ...o });
   const append = (lines) => fs.appendFileSync(usagePath, lines.map(usage).join("\n") + "\n", "utf8");
   // Older padding traffic from other sessions so the scan has to cross several chunks and then stop early.
-  append(Array.from({ length: 160 }, (_, i) => ({ t: iso(now - 180 * min + i * 30_000), session: `0000${String(i).padStart(4, "0")}-pad0-4000-8000-000000000000`, req: "pro-200/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh", padding: "x".repeat(120) })));
+  append(Array.from({ length: 160 }, (_, i) => ({ t: iso(now - 180 * min + i * 30_000), session: `0000${String(i).padStart(4, "0")}-pad0-4000-8000-000000000000`, req: "provider/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh", padding: "x".repeat(120) })));
   append([
-    { t: iso(now - 55 * min), session: legacyTid, native_session: legacyTid, req: "pro-200/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
-    { t: iso(now - 19 * min), session: tid, native_session: tid, req: "pro-200/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
-    { t: iso(now - 18 * min), session: tid, native_session: tid, req: "pro-200/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
-    { t: iso(now - 17 * min), session: tid, native_session: tid, req: "pro-200/gpt-6.2-astra", served: "gpt-6.2-astra", effort: "medium", kind: "compact" },
-    { t: iso(now - 17 * min), session: "ffffffff-0000-4000-8000-000000000000", req: "pro-200/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
+    { t: iso(now - 55 * min), session: legacyTid, native_session: legacyTid, req: "provider/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
+    { t: iso(now - 19 * min), session: tid, native_session: tid, req: "provider/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
+    { t: iso(now - 18 * min), session: tid, native_session: tid, req: "provider/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
+    { t: iso(now - 17 * min), session: tid, native_session: tid, req: "provider/gpt-6.2-astra", served: "gpt-6.2-astra", effort: "medium", kind: "compact" },
+    { t: iso(now - 17 * min), session: "ffffffff-0000-4000-8000-000000000000", req: "provider/gpt-6.2-sol", served: "gpt-6.2-sol", effort: "xhigh" },
   ]);
 
   const fullParse = fs.readFileSync(usagePath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((o) => o.session === tid);
@@ -2676,7 +2781,7 @@ test("completion reports state the served model/effort from the Magpie usage log
       prompt: "复核合同草案",
       cwd: dir,
       title: "P1 A–D 事前合同草案复核（第 1 轮，只读）",
-      model: "pro-200/gpt-6.2-sol",
+      model: "provider/gpt-6.2-sol",
       reasoningEffort: "xhigh",
       mode: "exec",
     });
@@ -2687,7 +2792,7 @@ test("completion reports state the served model/effort from the Magpie usage log
     const r1 = deliveries[0].text;
     assert.match(r1, /^\[Codex 任务回报\] 本轮结束/);
     assert.ok(r1.includes("- 标题: P1 A–D 事前合同草案复核（第 1 轮，只读）"));
-    assert.ok(r1.includes("- 请求模型: pro-200/gpt-6.2-sol (xhigh)"));
+    assert.ok(r1.includes("- 请求模型: provider/gpt-6.2-sol (xhigh)"));
     assert.ok(r1.includes("- 实际服务: gpt-6.2-sol / xhigh（本轮 3 次请求中 2 次，来源 Magpie 网关日志）；另有 compact gpt-6.2-astra / medium ×1"), r1);
     assert.ok(!r1.includes("- 注意:"));
     assert.equal(ctrl.store.getCodexTask(tid).observedModel, "gpt-6.2-sol");
@@ -2698,7 +2803,7 @@ test("completion reports state the served model/effort from the Magpie usage log
     await ctrl.handleAction("codex_send_message", { originKind: "claude", claudeSessionId: claudeOrigin, codexThreadId: tid, prompt: "看 r2", mode: "exec" });
     assert.match(ctrl.store.getCodexTask(tid).outputPath, /-turn2\.md$/);
     await ctrl.store.mutate((draft) => { draft.codexTasks[tid].turnStartedAt = now - 5 * min; });
-    append([{ t: iso(now - 4 * min), session: tid, native_session: tid, req: "pro-200/gpt-6.2-sol", served: "gpt-6.2-astra", effort: "high" }]);
+    append([{ t: iso(now - 4 * min), session: tid, native_session: tid, req: "provider/gpt-6.2-sol", served: "gpt-6.2-astra", effort: "high" }]);
     resolveCompletion({ ok: true, outcome: "completed", threadId: tid, output: "ROUND2_OK", error: null });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(deliveries.length, 2);
@@ -2706,7 +2811,7 @@ test("completion reports state the served model/effort from the Magpie usage log
     assert.match(r2, /^\[Codex 任务回报 · 本线程第 2 轮\] 本轮结束/);
     assert.ok(r2.includes("- 标题: P1 A–D 事前合同草案复核（第 2 轮，只读）"));
     assert.ok(r2.includes("- 实际服务: gpt-6.2-astra / high（本轮 1 次请求全部如此，来源 Magpie 网关日志）"), r2);
-    assert.ok(r2.includes("- 注意: 实际服务（gpt-6.2-astra / high）与请求（pro-200/gpt-6.2-sol / xhigh）不一致"), r2);
+    assert.ok(r2.includes("- 注意: 实际服务（gpt-6.2-astra / high）与请求（provider/gpt-6.2-sol / xhigh）不一致"), r2);
 
     // codex_task_status: latest turn vs whole thread, plus list view with requested vs observed.
     const st = await ctrl.handleAction("codex_task_status", { codexThreadId: tid });
@@ -2716,12 +2821,12 @@ test("completion reports state the served model/effort from the Magpie usage log
     assert.equal(st.task.observedEffort, "high");
     const listed = await ctrl.handleAction("codex_task_status", {});
     const row = listed.tasks.find((t) => t.codexThreadId === tid);
-    assert.deepEqual([row.turnSeq, row.requestedModel, row.requestedEffort, row.observedModel, row.observedEffort], [2, "pro-200/gpt-6.2-sol", "xhigh", "gpt-6.2-astra", "high"]);
+    assert.deepEqual([row.turnSeq, row.requestedModel, row.requestedEffort, row.observedModel, row.observedEffort], [2, "provider/gpt-6.2-sol", "xhigh", "gpt-6.2-astra", "high"]);
 
     // A task recorded before this change (observedModel null, like cdx-c5f3c78a on 12-08) is filled from the log.
     await ctrl.store.mutate((draft) => {
       draft.codexTasks[legacyTid] = {
-        taskId: "cdx-legacy01", codexThreadId: legacyTid, title: "旧任务", mode: "exec", requires: [], requestedModel: "pro-200/gpt-6.2-sol", reasoningEffort: "xhigh",
+        taskId: "cdx-legacy01", codexThreadId: legacyTid, title: "旧任务", mode: "exec", requires: [], requestedModel: "provider/gpt-6.2-sol", reasoningEffort: "xhigh",
         observedModel: null, status: "completed", awaitingReply: false, turnSeq: 1, turnStartedAt: now - 60 * min,
         createdAt: iso(now - 60 * min), updatedAt: iso(now - 50 * min), pendingReplies: [], pendingAgyDeliveries: [], pendingCodexDeliveries: [],
       };
@@ -2734,18 +2839,18 @@ test("completion reports state the served model/effort from the Magpie usage log
     assert.equal(ctrl.store.getCodexTask(legacyTid).observedEffort, "xhigh");
 
     // Claude reverse task report: requested vs served, Claude subagent traffic listed separately.
-    const created = await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "复核一下", cwd: dir, title: "Opus 复核", model: "yzy/claude-opus-5-5", effort: "max", mode: "background" });
+    const created = await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "复核一下", cwd: dir, title: "Opus 复核", model: "provider/claude-opus-5-5", effort: "max", mode: "background" });
     assert.equal(created.handoffAppendix, undefined, "plain worker dispatch is not a handoff");
     await ctrl.store.mutate((draft) => { draft.claudeTasks[bgSid].turnStartedAt = now - 10 * min; });
     append([
-      { t: iso(now - 9 * min), agent: "claude", session: bgSid, native_session: bgSid, req: "yzy/claude-opus-5-5", served: "claude-opus-5-5", effort: "max" },
-      { t: iso(now - 8 * min), agent: "claude", session: bgSid, native_session: bgSid, req: "yzy/claude-opus-5-5", served: "claude-opus-5-5", effort: "max" },
+      { t: iso(now - 9 * min), agent: "claude", session: bgSid, native_session: bgSid, req: "provider/claude-opus-5-5", served: "claude-opus-5-5", effort: "max" },
+      { t: iso(now - 8 * min), agent: "claude", session: bgSid, native_session: bgSid, req: "provider/claude-opus-5-5", served: "claude-opus-5-5", effort: "max" },
       { t: iso(now - 8 * min), agent: "claude", session: bgSid, native_session: bgSid, req: "claude-haiku-5-5", served: "claude-haiku-5-5", effort: "medium", subagent: "a1b2c3" },
     ]);
     await ctrl.handleAction("claude_stop_event", { session_id: bgSid, hook_event_name: "Stop", last_assistant_message: "OPUS_DONE" });
     const cc = agySent.at(-1).text;
     assert.match(cc, /^\[Claude 任务回报\] 本轮结束/);
-    assert.ok(cc.includes("- 请求模型: yzy/claude-opus-5-5 (max)"));
+    assert.ok(cc.includes("- 请求模型: provider/claude-opus-5-5 (max)"));
     assert.ok(cc.includes("- 实际服务: claude-opus-5-5 / max（本轮 3 次请求中 2 次，来源 Magpie 网关日志）；另有 子代理 claude-haiku-5-5 / medium ×1"), cc);
     assert.equal(ctrl.store.getClaudeTask(bgSid).observedEffort, "max");
   } finally {
@@ -2821,7 +2926,7 @@ test("handoff briefs carry the outgoing controller's raw log, a full skeleton an
       prompt: `【P1 主控正式交棒】先读 ${handoffNow}（存在），再继续 A/B/C/D。`,
       cwd: workspaceRoot,
       title: "P1 主控接管（Opus 5.5 max · A/B/C/D 增强实验与终审）",
-      model: "yzy/claude-opus-5-5",
+      model: "provider/claude-opus-5-5",
       effort: "max",
       mode: "background",
     });
@@ -3339,7 +3444,7 @@ test("Codex exec takes the brief on stdin and mirrors its event stream to files;
         cwd: dir,
         mode: "exec",
         requires: [],
-        requestedModel: "pro-200/gpt-6.2-sol",
+        requestedModel: "provider/gpt-6.2-sol",
         reasoningEffort: "xhigh",
         replyTarget: { kind: "claude", sessionId: ME },
         outputPath: out2,
@@ -3701,7 +3806,7 @@ test("review fixes: Codex exec files only settle their own turn; progress messag
     };
     const rec = (tid, extra) => ({
       taskId: `cdx-${tid.slice(0, 4)}`, codexThreadId: tid, title: `exec ${tid.slice(0, 4)}`, cwd: dir, mode: "exec", requires: [],
-      requestedModel: "pro-200/gpt-6.2-sol", reasoningEffort: "xhigh", replyTarget: { kind: "claude", sessionId: ME },
+      requestedModel: "provider/gpt-6.2-sol", reasoningEffort: "xhigh", replyTarget: { kind: "claude", sessionId: ME },
       pid: deadPid, status: "running", awaitingReply: true, seenTurnIds: [], turnStartedAt: Date.now() - 60_000,
       pendingReplies: [], pendingAgyDeliveries: [], pendingCodexDeliveries: [],
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ...extra,
@@ -3770,7 +3875,7 @@ test("review fixes: a council member's first verdict stays final when the user k
       status: "running", finalized: false, attachments: [],
       members: [
         { name: "neon", kind: "agy", requestedModel: "gemini-4-neon-xhigh", status: "running", startedAtMs: Date.now(), output: "", error: null, targetId: cid },
-        { name: "astra", kind: "codex", requestedModel: "pro-200/gpt-6.2-astra", status: "running", startedAtMs: Date.now(), output: "", error: null },
+        { name: "astra", kind: "codex", requestedModel: "provider/gpt-6.2-astra", status: "running", startedAtMs: Date.now(), output: "", error: null },
       ],
       createdAt: nowIso, updatedAt: nowIso,
     };
@@ -4155,7 +4260,7 @@ test("review fixes (round 2): an exec follow-up records its turn with all of its
   const nowIso = new Date().toISOString();
   const base = (tid, extra) => ({
     taskId: `cdx-${tid.slice(0, 4)}`, codexThreadId: tid, title: `exec ${tid.slice(0, 4)}`, cwd: dir, mode: "exec", requires: [],
-    requestedModel: "pro-200/gpt-6.2-sol", reasoningEffort: "xhigh", replyTarget: { kind: "claude", sessionId: ME },
+    requestedModel: "provider/gpt-6.2-sol", reasoningEffort: "xhigh", replyTarget: { kind: "claude", sessionId: ME },
     pid: deadPid, seenTurnIds: [], turnStartedAt: Date.now() - 60_000,
     pendingReplies: [], pendingAgyDeliveries: [], pendingCodexDeliveries: [], createdAt: nowIso, updatedAt: nowIso, ...extra,
   });

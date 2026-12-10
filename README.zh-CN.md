@@ -220,7 +220,7 @@ Claude Desktop 会让空闲的标签页休眠。发给休眠标签页的回报�
 
 ### 背靠背评审团
 
-三端都可以用 `council_start` 把同一个问题同时发给多个成员，每个成员在各自隔离的对话里作答。所有成员都答完后，一份合并报告送回发起的对话，同时保存到磁盘。
+三端都可以用 `council_start` 把同一个问题同时发给多个成员，每个成员在各自隔离的对话里作答。所有成员都答完后，一份合并报告送回发起的对话，同时保存到磁盘。不传 `members` 时使用默认阵容，阵容里的模型可以用环境变量修改（见 [docs/configuration.md](docs/configuration.md#review-council-models)）。
 
 ### 主控交接
 
@@ -253,6 +253,7 @@ Claude Desktop 和 Codex Desktop 都不允许外部程序直接开出侧边栏�
 | `AGENT_BATON_MODEL_CHECK=0` | 关闭[模型核对](#模型核对)：任务书不再请对方报模型，回报里也没有核对行（单次传的 `model_check` 优先） |
 | `AGENT_BATON_LARK_CLI` | 飞书通知使用的 `lark-cli` 路径 |
 | `AGENT_BATON_NO_AUTOSTART=1` | 禁止插件自动拉起 Broker |
+| `AGENT_BATON_COUNCIL_CODEX_MODEL`、`AGENT_BATON_COUNCIL_CLAUDE_MODEL`、`AGENT_BATON_DEFAULT_CODEX_MODEL` | 默认评审团使用的模型（默认分别为 `gpt-6.2-astra`、`claude-opus-5-5`、`gpt-6.2-sol`）；模型网关要求使用自己的路由名时设置 |
 
 全部环境变量、通知设置和状态目录中的文件说明见 [docs/configuration.md](docs/configuration.md)。
 

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { findCodexExecutable, getCodexHomeDir, getStateDir } from "./protocol.mjs";
+import { findCodexExecutable, getCodexHomeDir, getDefaultCodexModel, getStateDir } from "./protocol.mjs";
 import { materializeLongText, sanitizeChildEnv } from "./runtime-env.mjs";
 
 const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
@@ -475,7 +475,7 @@ export function launchPersistentCodexExec({
 export async function runCodexCouncilMember({
   prompt,
   cwd = undefined,
-  model = "pro-200/gpt-6.2-sol",
+  model = undefined,
   reasoningEffort = "xhigh",
   attachments = [],
   outputPath,
@@ -484,6 +484,8 @@ export async function runCodexCouncilMember({
   serviceTier = "default",
 } = {}) {
   if (!outputPath) throw new Error("outputPath is required for Codex council member");
+  // Resolved here because a default parameter cannot read `env`, which is destructured after `model`.
+  if (model === undefined) model = getDefaultCodexModel(env);
   const tier = normalizeCodexServiceTier(serviceTier);
   const validatedCwd = resolveValidatedCwd(cwd);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });

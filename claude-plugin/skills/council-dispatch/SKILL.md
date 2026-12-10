@@ -18,7 +18,7 @@ Use `council_start` when you need independent, blind cross-family review or plan
    - Do **not** include another model's draft opinion inside the brief (preserve strict blind isolation).
 
 2. **Launch once with `council_start`**:
-   - Pass `claude_session_id: "${CLAUDE_SESSION_ID}"`, `topic`, `prompt`, `cwd`, and optional `members` (default: `neon` on Antigravity `gemini-4-neon-xhigh` + `astra` on Codex `pro-200/gpt-6.2-astra / medium`).
+   - Pass `claude_session_id: "${CLAUDE_SESSION_ID}"`, `topic`, `prompt`, `cwd`, and optional `members` (default: `neon` on Antigravity `gemini-4-neon-xhigh` + `astra` on Codex `gpt-6.2-astra / medium`; the broker takes the Codex model from `AGENT_BATON_COUNCIL_CODEX_MODEL` when it is set).
    - Stop after launching — do **not** poll in a loop.
 
 3. **Adjudicate on wakeup**:

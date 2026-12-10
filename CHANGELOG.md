@@ -8,6 +8,10 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 - **Model check.** Briefs sent with the six dispatch tools end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply (not added when the brief already asks; never added to handoffs, council members or messages that expect no reply). Each report's second line compares the dispatch, that self-report and the Magpie gateway's record of the turn, matched by session id, time window and client label, and flags any difference. A missing gateway record is reported as such and never blocks the reply. The result is also kept on the task and returned by the status and transcript tools.
 - `model_check` argument on the six dispatch tools, and the `AGENT_BATON_MODEL_CHECK=0` environment variable to turn the check off.
 
+### Changed
+- **Review council models are configurable.** The default council line-up and Codex members without a model now read `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_COUNCIL_CODEX_MODEL` and `AGENT_BATON_DEFAULT_CODEX_MODEL`. Without them they use the bare model ids `claude-opus-5-5`, `gpt-6.2-astra` and `gpt-6.2-sol` instead of gateway-specific route names. Set the variables if your gateway needs its own names; see [docs/configuration.md](docs/configuration.md#review-council-models).
+- Tool descriptions, skills and tests use neutral model examples.
+
 ## [1.0.0] - 2026-12-09
 
 First public release.

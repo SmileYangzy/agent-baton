@@ -24,7 +24,8 @@ description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in b
   - 若 Codex 执行中调用了 `bridge_mark_waiting_for_user`（需要人工登录/2FA/验证码），本会话会收到暂停提示，等用户处理完后 Codex 会继续执行并在最终结束时自动回传结果。
 
 - **纯代码 / 文本 / 持久化线程任务**（无需内置浏览器）：
-  - 直接调用 `codex_new_task({ prompt, cwd, model: "pro-200/gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`，自动启动持久化 `codex exec --json` 创建可追问的真实 Codex 线程，完成后自动回报。
+  - 直接调用 `codex_new_task({ prompt, cwd, model: "gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`，自动启动持久化 `codex exec --json` 创建可追问的真实 Codex 线程，完成后自动回报。
+  - `model` 写你的 Codex 能用的模型名；经网关转发、需要供应商前缀时写成 `<provider>/gpt-6.2-sol` 的形式。不传 `model` 时用 `~/.codex/config.toml` 里的默认模型。
   - 速度档默认是标准档（`service_tier: "default"`），即使用户在 VS Code / 桌面端 Codex 里开了 Fast 也不会跟着走；只有用户明确要 Fast 时才传 `service_tier: "priority"`。档位只对 exec 生效，desktop_relay 与 queue 由 Codex 桌面端自己的设置决定。
 
 ## 2. 追问、查状态与读历史

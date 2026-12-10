@@ -16,6 +16,9 @@ import {
   getAgyProjectsDir,
   getBridgePipePath,
   getClaudeSessionsDir,
+  getCouncilClaudeModel,
+  getCouncilCodexModel,
+  getDefaultCodexModel,
   getStateDir,
   getStopSpoolDir,
   getTasksFilePath,
@@ -5491,19 +5494,22 @@ export function createBridgeController({
         const attachments = prepareAttachments(payload.attachments, { cwd });
         const timeoutMs = Math.max(30_000, Math.min((Number(payload.timeoutSec) || 600) * 1000, 3_600_000));
 
+        const councilCodexModel = getCouncilCodexModel(env);
+        const councilClaudeModel = getCouncilClaudeModel(env);
+        const defaultCodexModel = getDefaultCodexModel(env);
         const defaultMembers = originKind === "claude"
           ? [
               { name: "neon", kind: "agy", model: DEFAULT_MODEL, project: "Claude-Workers" },
-              { name: "astra", kind: "codex", model: "pro-200/gpt-6.2-astra", reasoningEffort: "medium" },
+              { name: "astra", kind: "codex", model: councilCodexModel, reasoningEffort: "medium" },
             ]
           : (originKind === "codex"
             ? [
-                { name: "opus", kind: "claude", model: "yzy/claude-opus-5-5", effort: "xhigh" },
+                { name: "opus", kind: "claude", model: councilClaudeModel, effort: "xhigh" },
                 { name: "neon", kind: "agy", model: DEFAULT_MODEL, project: "Claude-Workers" },
               ]
             : [
-                { name: "opus", kind: "claude", model: "yzy/claude-opus-5-5", effort: "xhigh" },
-                { name: "astra", kind: "codex", model: "pro-200/gpt-6.2-astra", reasoningEffort: "medium" },
+                { name: "opus", kind: "claude", model: councilClaudeModel, effort: "xhigh" },
+                { name: "astra", kind: "codex", model: councilCodexModel, reasoningEffort: "medium" },
               ]);
         const rawMembers = Array.isArray(payload.members) && payload.members.length > 0 ? payload.members : defaultMembers;
         if (rawMembers.length < 1 || rawMembers.length > 5) {
@@ -5527,7 +5533,7 @@ export function createBridgeController({
           return {
             name,
             kind,
-            model: m?.model ? String(m.model).trim() : (kind === "agy" ? DEFAULT_MODEL : (kind === "codex" ? "pro-200/gpt-6.2-sol" : null)),
+            model: m?.model ? String(m.model).trim() : (kind === "agy" ? DEFAULT_MODEL : (kind === "codex" ? defaultCodexModel : null)),
             reasoningEffort: m?.reasoningEffort ? String(m.reasoningEffort).trim() : (kind === "codex" ? "xhigh" : null),
             effort: (m?.effort || (kind === "claude" ? m?.reasoningEffort : null)) ? String(m.effort || m.reasoningEffort).trim() : null,
             project: m?.project ? String(m.project).trim() : (kind === "agy" ? "Claude-Workers" : null),
@@ -5650,7 +5656,7 @@ export function createBridgeController({
             void runCodexMember({
               prompt: codexPrompt,
               cwd,
-              model: m.model || "pro-200/gpt-6.2-sol",
+              model: m.model || defaultCodexModel,
               reasoningEffort: m.reasoningEffort || "xhigh",
               serviceTier: m.serviceTier || "default",
               attachments,
