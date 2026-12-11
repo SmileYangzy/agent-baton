@@ -103,6 +103,7 @@ const MAX_REPLY_CHARS = 6000;
 const UNMATCHED_STOP_TTL_MS = 60_000;
 const AGY_ADAPTER_TTL_MS = 45_000;
 const CODEX_RELAY_TTL_MS = 60_000;
+const CODEX_RELAY_EMPTY_RETRY_MS = 60_000;
 const CODEX_HOOK_TRUST_TTL_MS = 10 * 60_000;
 const CODEX_ROLLOUT_GRACE_MS = 60_000;
 const CODEX_ROLLOUT_TRACK_MS = 24 * 3600_000;
@@ -900,7 +901,7 @@ export function createBridgeController({
     return resolved;
   }
 
-  // Called when session `sessionId` (desktop tab `hostSessionId`) starts, submits a prompt or stops: adopt everything that
+  // Called when session `sessionId` (desktop tab `hostSessionId`) submits a prompt or stops: adopt everything that
   // was addressed to the earlier CLI ids of the same tab.
   async function adoptPredecessorsFor(sessionId, hostSessionId) {
     const sid = String(sessionId || "").trim();
@@ -1172,6 +1173,7 @@ export function createBridgeController({
   const codexRelayWaiters = new Set();
   let codexRelayLastSeenAt = 0;
   let codexRelayThreadId = null;
+  let codexRelayLastEmptyAt = null; // Only for the current identified Relay owner.
 
   function isAgyAdapterFresh() {
     return Boolean(agyAdapter && (Date.now() - agyAdapter.lastHeartbeatAt) < AGY_ADAPTER_TTL_MS);
@@ -6705,13 +6707,24 @@ export function createBridgeController({
             }
           }
         }
-        const waitSec = codexRelayWaitSeconds(payload.waitSec);
+        if (relayThreadId && relayThreadId !== codexRelayThreadId) {
+          codexRelayThreadId = relayThreadId;
+          codexRelayLastEmptyAt = null;
+        }
+        const repeatedEmpty = relayThreadId && codexRelayLastEmptyAt !== null
+          && nowFn() - codexRelayLastEmptyAt <= CODEX_RELAY_EMPTY_RETRY_MS;
+        const waitSec = codexRelayWaitSeconds(repeatedEmpty ? undefined : payload.waitSec);
         const maxJobs = Math.max(1, Math.min(Number(payload.maxJobs) || 5, 20));
         codexRelayLastSeenAt = Date.now();
-        if (relayThreadId) codexRelayThreadId = relayThreadId;
+        const recordReceived = (jobs) => {
+          if (relayThreadId && relayThreadId === codexRelayThreadId && !meta?.signal?.aborted) {
+            codexRelayLastEmptyAt = jobs.length > 0 ? null : nowFn();
+          }
+          return jobs;
+        };
         const immediate = await claimPendingRelayJobs({ maxJobs, relayThreadId });
         if (immediate.length > 0 || waitSec <= 0) {
-          return { relayOnline: true, jobs: immediate, timedOut: false };
+          return { relayOnline: true, jobs: recordReceived(immediate), timedOut: false };
         }
 
         return await new Promise((resolve) => {
@@ -6731,9 +6744,9 @@ export function createBridgeController({
               codexRelayLastSeenAt = Date.now();
               try {
                 const jobs = await claimPendingRelayJobs({ maxJobs, relayThreadId });
-                resolve({ relayOnline: true, jobs, timedOut: false });
+                resolve({ relayOnline: true, jobs: recordReceived(jobs), timedOut: false });
               } catch (err) {
-                resolve({ relayOnline: true, jobs: [], error: err?.message || String(err) });
+                resolve({ relayOnline: true, jobs: recordReceived([]), error: err?.message || String(err) });
               }
             },
             cancel: () => {
@@ -6751,6 +6764,7 @@ export function createBridgeController({
             if (!relayThreadId || codexRelayThreadId === relayThreadId) {
               codexRelayLastSeenAt = 0;
               codexRelayThreadId = null;
+              codexRelayLastEmptyAt = null;
             }
             resolve({ relayOnline: false, jobs: [], disconnected: true });
           };
@@ -6767,7 +6781,7 @@ export function createBridgeController({
             cleanupAbort();
             codexRelayWaiters.delete(waiter);
             codexRelayLastSeenAt = Date.now();
-            resolve({ relayOnline: true, jobs: [], timedOut: true });
+            resolve({ relayOnline: true, jobs: recordReceived([]), timedOut: true });
           }, waitSec * 1000);
           codexRelayWaiters.add(waiter);
 

@@ -10,13 +10,13 @@ description: Run a dedicated Codex Desktop Relay tab that receives desktop-capab
 ## 铁律
 
 1. **绝不在本 Relay 标签页里直接执行子任务**——本标签页只做接单、调用 `codex_app` 创建/转发线程、回执 `bridge_ack_relay`。
-2. **待命时可省略 `wait_sec`**。Broker 将默认值和所有大于 10 的值统一为 240 秒，有任务即返回；单次接单仍可指定 0–10 秒。
+2. **待命时省略 `wait_sec`**。Broker 最多等 240 秒，有任务即返回；不要用短等待参数循环接单。
 3. **Relay 只负责转发**：建议在 Codex 的模型选择器中为这个标签页选低推理等级；不改变被派任务的模型设置。
 
 ## 两种运行模式
 
 - **按需单次接单模式**（用户只说“接单”、“收单”或“处理队列”）：
-  1. 调用一次 `bridge_receive({ wait_sec: 5, max_jobs: 5 })`。
+  1. 只调用一次 `bridge_receive({ wait_sec: 5, max_jobs: 5 })`。
   2. 处理完本批所有 jobs 并逐条 `bridge_ack_relay` 后，直接简短汇报结果并**立刻停止**（不继续空转）。
 - **轻待命模式**（用户输入 `$baton-relay` 或“待命”）：
   1. 循环调用 `bridge_receive({ max_jobs: 5 })`。
