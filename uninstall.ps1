@@ -14,11 +14,18 @@ $StateDir = if ($env:AGENT_BATON_STATE_DIR) { $env:AGENT_BATON_STATE_DIR } else 
 $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
 $NodeExe = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 
+function Invoke-NativeCapture([string]$Executable, [string[]]$Arguments) {
+  # Keep redirected stderr available to the caller's exit-code and message checks.
+  if ($PSVersionTable.PSVersion.Major -lt 7) { $ErrorActionPreference = "Continue" }
+  & $Executable @Arguments 2>&1
+}
+
 function Find-CodexExe {
   if ($env:AGENT_BATON_CODEX_EXE -and (Test-Path -LiteralPath $env:AGENT_BATON_CODEX_EXE)) {
     return $env:AGENT_BATON_CODEX_EXE
   }
-  $winApps = Join-Path ($env:ProgramFiles ? $env:ProgramFiles : "C:\Program Files") "WindowsApps"
+  $programFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { "C:\Program Files" }
+  $winApps = Join-Path $programFiles "WindowsApps"
   if (Test-Path -LiteralPath $winApps) {
     $cand = Get-ChildItem -Path $winApps -Directory -Filter "OpenAI.Codex_*" -ErrorAction SilentlyContinue |
       ForEach-Object { Join-Path $_.FullName "app\resources\codex.exe" } |
@@ -84,11 +91,11 @@ if (-not $SkipClaude) {
     if ($cmd) { $claudeExe = $cmd.Source }
   }
   if ($claudeExe) {
-    $uOut = & $claudeExe plugin uninstall agent-baton@agent-baton --scope user 2>&1
+    $uOut = Invoke-NativeCapture $claudeExe @("plugin", "uninstall", "agent-baton@agent-baton", "--scope", "user")
     if ($LASTEXITCODE -ne 0 -and ($uOut -join "`n") -notmatch 'not installed|not found|does not exist') {
       throw "claude plugin uninstall failed (exit $LASTEXITCODE): $($uOut -join ' ')"
     }
-    $mOut = & $claudeExe plugin marketplace remove agent-baton 2>&1
+    $mOut = Invoke-NativeCapture $claudeExe @("plugin", "marketplace", "remove", "agent-baton")
     if ($LASTEXITCODE -ne 0 -and ($mOut -join "`n") -notmatch 'not found|does not exist|not installed') {
       throw "claude plugin marketplace remove failed (exit $LASTEXITCODE): $($mOut -join ' ')"
     }
@@ -101,11 +108,11 @@ if (-not $SkipCodex) {
   Write-Host "[4/4] Removing Codex Agent Baton plugin and Stop hook entry (CODEX_HOME=$CodexHome)..."
   $codexExe = Find-CodexExe
   if ($codexExe) {
-    $rmOut = & $codexExe plugin remove agent-baton@agent-baton 2>&1
+    $rmOut = Invoke-NativeCapture $codexExe @("plugin", "remove", "agent-baton@agent-baton")
     if ($LASTEXITCODE -ne 0 -and ($rmOut -join "`n") -notmatch 'not installed|not found|does not exist') {
       Write-Warning "codex plugin remove exited $LASTEXITCODE`: $($rmOut -join ' ')"
     }
-    $mpRmOut = & $codexExe plugin marketplace remove agent-baton 2>&1
+    $mpRmOut = Invoke-NativeCapture $codexExe @("plugin", "marketplace", "remove", "agent-baton")
     if ($LASTEXITCODE -ne 0 -and ($mpRmOut -join "`n") -notmatch 'not found|does not exist|not installed') {
       Write-Warning "codex plugin marketplace remove exited $LASTEXITCODE`: $($mpRmOut -join ' ')"
     }

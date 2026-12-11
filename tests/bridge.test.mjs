@@ -3635,10 +3635,10 @@ test("I: metadata reads the rollout header and resume pins only a valid provider
   }
 });
 
-test("J: install.ps1 and scripts/*.ps1 parse in Windows PowerShell", { skip: process.platform !== "win32" }, (t) => {
+test("J: install.ps1, uninstall.ps1, and scripts/*.ps1 parse in Windows PowerShell", { skip: process.platform !== "win32" }, (t) => {
   const parseScript = `
     $ErrorActionPreference = 'Stop'
-    $files = @(Get-Item -LiteralPath install.ps1) + @(Get-ChildItem -LiteralPath scripts -Filter '*.ps1' -File -Recurse)
+    $files = @(Get-Item -LiteralPath install.ps1,uninstall.ps1) + @(Get-ChildItem -LiteralPath scripts -Filter '*.ps1' -File -Recurse)
     foreach ($file in $files) {
       $tokens = $null
       $parseErrors = $null
@@ -3659,15 +3659,18 @@ test("J: Windows PowerShell captures CLI stderr without aborting before the exit
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fake = path.join(dir, "probe.cjs");
   fs.writeFileSync(fake, `process.stderr.write("probe stderr\\n"); process.exitCode = 42;`);
-  // Load just the capture helper, never the installer body.
+  // Load just the capture helpers, never the install or uninstall body.
   const script = `
     $ErrorActionPreference = 'Stop'
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'install.ps1'), [ref]$null, [ref]$null)
-    $helper = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-NativeCapture'}, $false)
-    if ($helper) { . ([scriptblock]::Create($helper.Extent.Text)); $captured = Invoke-NativeCapture $env:BATON_TEST_NODE @($env:BATON_TEST_CLI) }
-    else { $captured = & $env:BATON_TEST_NODE $env:BATON_TEST_CLI 2>&1 }
-    if ($LASTEXITCODE -ne 42 -or [string]$captured -notmatch 'probe stderr') { exit 1 }
-    Write-Output 'stderr captured; CLI exit 42'
+    foreach ($file in @('install.ps1', 'uninstall.ps1')) {
+      $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$null, [ref]$null)
+      $helper = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-NativeCapture'}, $false)
+      if (-not $helper) { Write-Output ('Missing native capture helper in ' + $file); exit 1 }
+      . ([scriptblock]::Create($helper.Extent.Text))
+      $captured = Invoke-NativeCapture $env:BATON_TEST_NODE @($env:BATON_TEST_CLI)
+      if ($LASTEXITCODE -ne 42 -or [string]$captured -notmatch 'probe stderr') { exit 1 }
+      Write-Output ($file + ': stderr captured; CLI exit 42')
+    }
   `;
   const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
     cwd: REPO_ROOT, env: { ...process.env, BATON_TEST_NODE: process.execPath, BATON_TEST_CLI: fake }, encoding: "utf8", windowsHide: true,
