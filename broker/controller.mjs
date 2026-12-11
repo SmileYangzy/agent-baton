@@ -66,6 +66,7 @@ import {
   normalizeCodexServiceTier,
   queueCodexThreadMessage,
   readCodexExecOutcomeFromFiles,
+  readCodexSessionMeta,
   readCodexTranscriptTurns,
   runCodexCouncilMember,
 } from "../shared/codex-hygiene.mjs";
@@ -571,6 +572,10 @@ function execTurnOf(task) {
   return m ? Number(m[1]) : null;
 }
 
+function execRunKey(taskId, turnSeq) {
+  return `${taskId}:${turnSeq}`;
+}
+
 export function createBridgeController({
   env = process.env,
   store = new TaskStore(getTasksFilePath(env)),
@@ -657,6 +662,22 @@ export function createBridgeController({
       return result;
     })();
     return check.promise;
+  }
+
+  async function recordCodexProjectPath(threadId, rolloutPath) {
+    const existing = store.getCodexTask(threadId);
+    if (existing?.mode !== "desktop_relay" || existing.codexProjectPathFromRollout) return;
+    const cwd = readCodexSessionMeta(rolloutPath, threadId)?.cwd;
+    if (!cwd) return;
+    const hint = await store.mutate((draft) => {
+      const t = draft.codexTasks[threadId];
+      if (t?.mode !== "desktop_relay" || t.codexProjectPathFromRollout) return null;
+      const previous = t.codexProjectPath;
+      t.codexProjectPath = cwd;
+      t.codexProjectPathFromRollout = true;
+      return previous;
+    });
+    if (hint && !samePathDir(hint, cwd)) log(`Codex Relay project mismatch (${threadId}): ACK ${hint}; using rollout ${cwd}`);
   }
 
   function readTrackedCodexRollout(threadId, rolloutPath) {
@@ -1150,7 +1171,6 @@ export function createBridgeController({
   // Active Codex Desktop Relay long-poll waiters & heartbeat tracking.
   const codexRelayWaiters = new Set();
   let codexRelayLastSeenAt = 0;
-  let codexRelayConsecutiveEmpty = 0;
   let codexRelayThreadId = null;
 
   function isAgyAdapterFresh() {
@@ -1510,7 +1530,10 @@ export function createBridgeController({
           return skip("reserved_relay_reply");
         }
       }
-      if (!nativeFollowUp && (!t.awaitingReply || (Number(t.lastDeliveredTurnSeq) || 0) >= (Number(t.turnSeq) || 1))) {
+      // Exec completion/recovery can settle an unreported turn; a native Stop alone cannot claim it.
+      const shouldDeliver = t.awaitingReply || nativeFollowUp;
+      const recordOnlyExec = typeof expectedTurnSeq === "number" && execTurnOf(t) === expectedTurnSeq && t.status === "running";
+      if (!nativeFollowUp && ((!shouldDeliver && !recordOnlyExec) || (Number(t.lastDeliveredTurnSeq) || 0) >= (Number(t.turnSeq) || 1))) {
         return skip("already_delivered");
       }
       if (turnId) t.seenTurnIds = [...(t.seenTurnIds || []), turnId].slice(-20);
@@ -1536,7 +1559,7 @@ export function createBridgeController({
       const summary = (replyContent || errorText || outcome).slice(0, 300);
 
       t.awaitingReply = false;
-      t.lastDeliveredTurnSeq = t.turnSeq;
+      if (shouldDeliver) t.lastDeliveredTurnSeq = t.turnSeq;
       t.codexSendDeliveryId = null;
       t.status = outcome;
       t.lastError = outcome === "error" ? (errorText || "Codex execution failed") : null;
@@ -1554,11 +1577,12 @@ export function createBridgeController({
       if (modelCheck) t.lastModelCheck = modelCheck;
       else delete t.lastModelCheck;
 
-      const replyId = crypto.randomUUID();
+      const replyId = shouldDeliver ? crypto.randomUUID() : null;
       t.lastReplyId = replyId;
       t.lastReplySource = stopSource;
       t.lastReplyDeliveredAt = null;
       t.lastDeliveryError = null;
+      if (!shouldDeliver) return { codexThreadId: t.codexThreadId || actualKey, outcome, delivered: false };
       const reportTask = nativeFollowUp ? { ...t, requestedModel: null, reasoningEffort: null } : t;
       const messageText = formatCodexReply(reportTask, {
         outcome,
@@ -1710,6 +1734,9 @@ export function createBridgeController({
     if (!transcriptPath) {
       const meta = await findCodexRollout(threadId).catch(() => null);
       if (meta?.rolloutPath) transcriptPath = meta.rolloutPath;
+    }
+    if (existing.mode === "desktop_relay" && !existing.codexProjectPathFromRollout) {
+      await recordCodexProjectPath(threadId, transcriptPath);
     }
     let turnId = rolloutTurn?.turnId || (typeof (payload.turn_id || payload.turnId) === "string"
       ? String(payload.turn_id || payload.turnId).trim() || null
@@ -2855,23 +2882,23 @@ export function createBridgeController({
 
       // 4. Codex exec turns started by an earlier Broker instance: collect the outcome from their files once they exit.
       for (const [key, t] of Object.entries(store.getSnapshot().codexTasks || {})) {
-        if (!t || t.mode !== "exec" || !t.awaitingReply || !t.outputPath) continue;
+        if (!t?.outputPath || (!t.awaitingReply && t.status !== "running")) continue;
         // The files belong to the turn exec started; a later queue / desktop-relay turn waits for its own Stop.
         if (execTurnOf(t) !== t.turnSeq) continue;
-        if (t.taskId && activeExecRuns.has(t.taskId)) continue;
+        if (activeExecRuns.has(execRunKey(t.taskId, t.turnSeq))) continue;
         if (Number.isInteger(t.pid) && t.pid > 0 && isProcessAlive(t.pid)) continue;
         // Events and stderr always sit next to the -o file of the same turn; separately stored paths may lag behind.
         const res = readCodexExecOutcomeFromFiles({ outputPath: t.outputPath });
         const tid = t.codexThreadId || res.threadId || null;
         const metaInfo = tid ? await findCodexRollout(tid).catch(() => null) : null;
-        await commitCodexTaskOutcome(key, {
+        const committed = await commitCodexTaskOutcome(key, {
           expectedTurnSeq: t.turnSeq,
           outcome: res.outcome,
           replyContent: res.output || null,
           errorText: res.error || "",
           transcriptPath: metaInfo?.rolloutPath || t.lastTranscriptPath || null,
         });
-        report.execReconciled += 1;
+        if (committed?.outcome) report.execReconciled += 1;
       }
 
       // 5. Desktop Stop may never run (for example, after its command changes and Codex requires fresh trust).
@@ -2883,6 +2910,7 @@ export function createBridgeController({
         recentThreads.add(tid);
         const meta = await findCodexRollout(tid).catch(() => null);
         const rolloutPath = meta?.rolloutPath || t.lastTranscriptPath;
+        if (!t.codexProjectPathFromRollout) await recordCodexProjectPath(tid, rolloutPath);
         const turns = readTrackedCodexRollout(tid, rolloutPath);
         if (!turns) continue;
         const candidates = new Map([...turns.values()].filter((turn) => turn.completedAt != null
@@ -6061,7 +6089,7 @@ export function createBridgeController({
             outputPath,
             timeoutMs,
           });
-          activeExecRuns.add(taskId);
+          activeExecRuns.add(execRunKey(taskId, 1));
           discoveredThreadId = await execRun.threadIdPromise;
           taskKey = discoveredThreadId || taskId;
           await store.mutate((draft) => {
@@ -6131,7 +6159,7 @@ export function createBridgeController({
         }).catch((err) => {
           log(`Persistent codex exec completion error (${taskKey}): ${err?.message || err}`);
         }).finally(() => {
-          activeExecRuns.delete(taskId);
+          activeExecRuns.delete(execRunKey(taskId, 1));
         });
 
         let earlyStop = null;
@@ -6327,7 +6355,8 @@ export function createBridgeController({
           const outputPath = path.join(getStateDir(env), "codex-runs", `${reservation.taskId}-turn${reservation.turnSeq}.md`);
           // Claim the turn for this Broker before its files are on record, then record the turn with all of its file paths
           // at once: a restart at any point reconciles this turn from this turn's files only, and never waits forever.
-          if (reservation.taskId) activeExecRuns.add(reservation.taskId);
+          const runKey = execRunKey(reservation.taskId, reservation.turnSeq);
+          activeExecRuns.add(runKey);
           await store.mutate((draft) => {
             const cur = draft.codexTasks[codexThreadId];
             if (cur && cur.turnSeq === reservation.turnSeq) {
@@ -6343,6 +6372,7 @@ export function createBridgeController({
           try {
             execRun = launchCodexExec({
               resumeThreadId: codexThreadId,
+              modelProvider: readCodexSessionMeta(meta?.rolloutPath || existing?.lastTranscriptPath, codexThreadId)?.modelProvider,
               prompt: fullPrompt,
               cwd,
               model,
@@ -6353,7 +6383,7 @@ export function createBridgeController({
               timeoutMs,
             });
           } catch (err) {
-            if (reservation.taskId) activeExecRuns.delete(reservation.taskId);
+            activeExecRuns.delete(runKey);
             await rollback();
             throw err;
           }
@@ -6367,24 +6397,20 @@ export function createBridgeController({
               cur.stderrPath = execRun.stderrPath || null;
             }
           });
-          void execRun.completion.catch(() => null).finally(() => {
-            if (reservation.taskId) activeExecRuns.delete(reservation.taskId);
-          });
-
-          if (waitForReply) {
-            void execRun.completion.then(async (res) => {
-              const latestMeta = await findCodexRollout(codexThreadId).catch(() => null);
-              await commitCodexTaskOutcome(codexThreadId, {
-                expectedTurnSeq: reservation.turnSeq,
-                outcome: res.outcome,
-                replyContent: res.output || null,
-                errorText: res.error || "",
-                transcriptPath: latestMeta?.rolloutPath || meta?.rolloutPath || null,
-              });
-            }).catch((err) => {
-              log(`Codex resume completion error (${codexThreadId}): ${err?.message || err}`);
+          void execRun.completion.then(async (res) => {
+            const latestMeta = await findCodexRollout(codexThreadId).catch(() => null);
+            await commitCodexTaskOutcome(codexThreadId, {
+              expectedTurnSeq: reservation.turnSeq,
+              outcome: res.outcome,
+              replyContent: res.output || null,
+              errorText: res.error || "",
+              transcriptPath: latestMeta?.rolloutPath || meta?.rolloutPath || null,
             });
-          }
+          }).catch((err) => {
+            log(`Codex resume completion error (${codexThreadId}): ${err?.message || err}`);
+          }).finally(() => {
+            activeExecRuns.delete(runKey);
+          });
 
           return {
             codexThreadId,
@@ -6679,22 +6705,13 @@ export function createBridgeController({
             }
           }
         }
-        if (relayThreadId && relayThreadId !== codexRelayThreadId) codexRelayConsecutiveEmpty = 0;
-        const waitSec = codexRelayWaitSeconds(payload.waitSec, relayThreadId ? codexRelayConsecutiveEmpty : 0);
+        const waitSec = codexRelayWaitSeconds(payload.waitSec);
         const maxJobs = Math.max(1, Math.min(Number(payload.maxJobs) || 5, 20));
         codexRelayLastSeenAt = Date.now();
         if (relayThreadId) codexRelayThreadId = relayThreadId;
-        const received = (jobs, timedOut) => {
-          if (relayThreadId && relayThreadId === codexRelayThreadId) {
-            if (jobs.length) codexRelayConsecutiveEmpty = 0;
-            else if (waitSec > 10) codexRelayConsecutiveEmpty = Math.min(2, codexRelayConsecutiveEmpty + 1);
-          }
-          return { relayOnline: true, jobs, timedOut };
-        };
-
         const immediate = await claimPendingRelayJobs({ maxJobs, relayThreadId });
         if (immediate.length > 0 || waitSec <= 0) {
-          return received(immediate, false);
+          return { relayOnline: true, jobs: immediate, timedOut: false };
         }
 
         return await new Promise((resolve) => {
@@ -6714,7 +6731,7 @@ export function createBridgeController({
               codexRelayLastSeenAt = Date.now();
               try {
                 const jobs = await claimPendingRelayJobs({ maxJobs, relayThreadId });
-                resolve(received(jobs, false));
+                resolve({ relayOnline: true, jobs, timedOut: false });
               } catch (err) {
                 resolve({ relayOnline: true, jobs: [], error: err?.message || String(err) });
               }
@@ -6734,7 +6751,6 @@ export function createBridgeController({
             if (!relayThreadId || codexRelayThreadId === relayThreadId) {
               codexRelayLastSeenAt = 0;
               codexRelayThreadId = null;
-              codexRelayConsecutiveEmpty = 0;
             }
             resolve({ relayOnline: false, jobs: [], disconnected: true });
           };
@@ -6751,7 +6767,7 @@ export function createBridgeController({
             cleanupAbort();
             codexRelayWaiters.delete(waiter);
             codexRelayLastSeenAt = Date.now();
-            resolve(received([], true));
+            resolve({ relayOnline: true, jobs: [], timedOut: true });
           }, waitSec * 1000);
           codexRelayWaiters.add(waiter);
 
@@ -6877,6 +6893,10 @@ export function createBridgeController({
           return { type: job.type, ok: false, deliveryId, error: job.error };
         });
 
+        if (ackOutcome.type === "create_thread" && ackOutcome.ok) {
+          const meta = await findCodexRollout(codexThreadId).catch(() => null);
+          await recordCodexProjectPath(codexThreadId, meta?.rolloutPath);
+        }
         if (ackOutcome.requeued) {
           wakeCodexRelayWaiter();
         }

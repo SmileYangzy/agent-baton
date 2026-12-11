@@ -3499,6 +3499,7 @@ test("H: no-reply exec resumes record completion and errors without dispatching 
   const tid = "14141414-1414-4414-8414-141414141414";
   const origin = "15151515-1515-4515-8515-151515151515";
   const rolloutPath = path.join(dir, "rollout.jsonl");
+  fs.writeFileSync(rolloutPath, JSON.stringify({ type: "session_meta", payload: { id: tid, cwd: dir, model_provider: "original-provider" } }) + "\n");
   const deliveries = [];
   const launches = [];
   const store = new TaskStore(path.join(dir, "tasks.json"));
@@ -3511,7 +3512,7 @@ test("H: no-reply exec resumes record completion and errors without dispatching 
       launches.push({ opts, finish });
       return { threadIdPromise: Promise.resolve(tid), completion, ...codexExecSidecarPaths(opts.outputPath) };
     },
-    findCodexRollout: async () => ({ rolloutPath, modelProvider: "original-provider" }),
+    findCodexRollout: async () => ({ rolloutPath }),
     lookupServedUsage: ([{ sinceMs }]) => ({ available: true, entries: new Map([[tid, [{ ms: sinceMs, served: "fixture-model", effort: "medium", status: 200 }]]]) }),
     deliverToClaude: async (sid, text) => { deliveries.push({ sid, text }); return { delivered: true }; },
     sendSentinel: async (notice) => deliveries.push(notice),
@@ -3651,6 +3652,30 @@ test("J: install.ps1 and scripts/*.ps1 parse in Windows PowerShell", { skip: pro
   assert.ifError(result.error);
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(result.stdout, /Parsed \d+ file\(s\) on 5\.1\./);
+});
+
+test("J: Windows PowerShell captures CLI stderr without aborting before the exit check", { skip: process.platform !== "win32" }, (t) => {
+  const dir = tempDir("baton-ps51-native-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, "probe.cjs");
+  fs.writeFileSync(fake, `process.stderr.write("probe stderr\\n"); process.exitCode = 42;`);
+  // Load just the capture helper, never the installer body.
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'install.ps1'), [ref]$null, [ref]$null)
+    $helper = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-NativeCapture'}, $false)
+    if ($helper) { . ([scriptblock]::Create($helper.Extent.Text)); $captured = Invoke-NativeCapture $env:BATON_TEST_NODE @($env:BATON_TEST_CLI) }
+    else { $captured = & $env:BATON_TEST_NODE $env:BATON_TEST_CLI 2>&1 }
+    if ($LASTEXITCODE -ne 42 -or [string]$captured -notmatch 'probe stderr') { exit 1 }
+    Write-Output 'stderr captured; CLI exit 42'
+  `;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    cwd: REPO_ROOT, env: { ...process.env, BATON_TEST_NODE: process.execPath, BATON_TEST_CLI: fake }, encoding: "utf8", windowsHide: true,
+  });
+  if (result.error?.code === "ENOENT") return t.skip("Windows PowerShell is not installed");
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /stderr captured; CLI exit 42/);
 });
 
 test("bridge-started Codex runs use the standard service tier unless Fast is explicitly requested", async () => {
