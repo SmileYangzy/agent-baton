@@ -14,7 +14,12 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     if (Test-Path -LiteralPath $localPwsh -PathType Leaf) { $pwsh = $localPwsh }
   }
   if ($pwsh) {
-    $forwardArgs = foreach ($entry in $PSBoundParameters.GetEnumerator()) {
+    $hostArgs = @('-NoProfile')
+    $processPolicy = Get-ExecutionPolicy -Scope Process
+    if ($processPolicy -ne 'Undefined') {
+      $hostArgs += @('-ExecutionPolicy', [string]$processPolicy)
+    }
+    $forwardArgs = @(foreach ($entry in $PSBoundParameters.GetEnumerator()) {
       if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
         if ($entry.Value.IsPresent) { "-$($entry.Key)" }
         else { '-{0}:$false' -f $entry.Key }
@@ -22,8 +27,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         "-$($entry.Key)"
         [string]$entry.Value
       }
-    }
-    & $pwsh -NoProfile -File $PSCommandPath @forwardArgs
+    })
+    & $pwsh @hostArgs -File $PSCommandPath @forwardArgs
     exit $LASTEXITCODE
   }
 }
