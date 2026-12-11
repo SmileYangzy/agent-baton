@@ -5,6 +5,8 @@ import { findCodexExecutable, getCodexHomeDir, getDefaultCodexModel, getStateDir
 import { materializeLongText, sanitizeChildEnv } from "./runtime-env.mjs";
 
 const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
+const SAFE_CODEX_PROVIDER_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const CODEX_SESSION_META_MAX_BYTES = 256 * 1024;
 
 // The Codex UIs (VS Code extension, Desktop) store their speed choice in the shared ~/.codex/config.toml as
 // service_tier = "priority" (Fast). Runs started by the bridge pass their own tier so they never inherit it:
@@ -65,6 +67,30 @@ function runCodexCommand(args, { cwd = undefined, env = process.env, timeoutMs =
 function normalizeCodexCwd(raw) {
   if (!raw || typeof raw !== "string") return "";
   return raw.replace(/^\\\\\?\\/, "");
+}
+
+function validCodexProvider(value) {
+  return typeof value === "string" && SAFE_CODEX_PROVIDER_RE.test(value);
+}
+
+// Only the first record describes the original thread. Do not read the whole, possibly very large rollout.
+export function readCodexSessionMeta(rolloutPath, threadId) {
+  if (!rolloutPath) return null;
+  let fd;
+  try {
+    fd = fs.openSync(rolloutPath, "r");
+    const buf = Buffer.allocUnsafe(CODEX_SESSION_META_MAX_BYTES);
+    const head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0));
+    const eol = head.indexOf(10);
+    const first = JSON.parse(head.subarray(0, eol < 0 ? head.length : eol).toString("utf8"));
+    if (first?.type !== "session_meta" || !first.payload || (threadId && first.payload.id !== threadId)) return null;
+    const { cwd, model_provider: provider } = first.payload;
+    return { cwd: normalizeCodexCwd(cwd) || null, modelProvider: validCodexProvider(provider) ? provider : null };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 function cleanTitle(raw) {
@@ -321,6 +347,7 @@ export function launchPersistentCodexExec({
   attachments = [],
   outputPath,
   resumeThreadId = null,
+  modelProvider = null,
   timeoutMs = 1_800_000,
   env = process.env,
   codexExe = null,
@@ -338,6 +365,8 @@ export function launchPersistentCodexExec({
     ? ["exec", "resume", "--json", "--skip-git-repo-check", "-o", outputPath]
     : ["exec", "--json", "--skip-git-repo-check", "-C", validatedCwd, "-o", outputPath];
 
+  // Quote the validated identifier so TOML does not coerce providers such as `true` to a non-string.
+  if (resumeThreadId && validCodexProvider(modelProvider)) args.push("-c", `model_provider=${JSON.stringify(modelProvider)}`);
   if (sandbox && ["read-only", "workspace-write", "danger-full-access"].includes(sandbox) && !resumeThreadId) {
     args.push("--sandbox", sandbox);
   }
