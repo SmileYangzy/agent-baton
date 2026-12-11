@@ -36,6 +36,7 @@ import {
   shouldRelaunchBrokerCleanly,
 } from "../shared/runtime-env.mjs";
 import { TaskStore } from "../shared/store.mjs";
+import { peerKeyPath, sendToClaudeSession } from "../shared/claude-pipe.mjs";
 import {
   detectHandoffIntent,
   labelTurnTitle,
@@ -388,6 +389,90 @@ test("lifecycle: follow-up Stop during send-message, duplicate cancel dedupe, cr
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("L: SessionStart leaves pending replies for the prompt hook or a real maintenance pipe write", async (t) => {
+  const plugin = stagePlugin(t, "claude-plugin");
+  const dir = tempDir("baton-session-wake-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sid = "11111111-2222-4333-8444-555555555555";
+  const hostSessionId = "local_22222222-3333-4444-8555-666666666666";
+  const conversationId = "33333333-4444-4555-8666-777777777777";
+  const env = { ...process.env, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_PIPE: testPipePath(),
+    AGENT_BATON_CLAUDE_SESSIONS_DIR: dir, CLAUDE_CODE_HOST_SESSION_ID: hostSessionId };
+  const store = new TaskStore(path.join(dir, "tasks.json"));
+  const seed = (replyId) => store.mutate((draft) => {
+    draft.tasks[conversationId] = { conversationId, title: "Fixture task", status: "completed",
+      originClaude: { sessionId: sid, hostSessionId }, pendingReplies: [{ replyId, targetSessionId: sid,
+        createdAt: new Date().toISOString(), text: `Fixture result ${replyId}` }] };
+  });
+  const hook = (event) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(plugin, "scripts", "session-hook.mjs")], { env, timeout: 8000 });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    child.once("error", reject);
+    child.stdin.on("error", reject);
+    child.once("close", (code) => code === 0 ? resolve(stdout) : reject(new Error(stderr || `hook exited ${code}`)));
+    child.stdin.end(JSON.stringify({ session_id: sid, transcript_path: path.join(dir, "transcript.jsonl"),
+      cwd: dir, permission_mode: "default", ...event }));
+  });
+  const startup = (source) => hook({ hook_event_name: "SessionStart", source });
+  const prompt = () => hook({ hook_event_name: "UserPromptSubmit", prompt: "Continue" });
+  const ctrl = createBridgeController({ env, store, maintenanceIntervalMs: 0,
+    findDesktopRecord: () => null, findDesktopSuccessor: () => null,
+    deliverToClaude: (id, text, opts) => sendToClaudeSession(id, text, { ...opts, sessionsDir: dir }),
+    sendSentinel: async () => null, log: () => {} });
+  const actions = [];
+  const server = await startBridgeServer({ pipePath: env.AGENT_BATON_PIPE, log: () => {},
+    controller: { handleAction: (...args) => { actions.push(args[0]); return ctrl.handleAction(...args); } } });
+  try {
+    await seed("prompt-reply");
+    for (const source of ["resume", "startup"]) assert.equal(await startup(source), "", source);
+    assert.deepEqual(actions, [], "a startup must not peek or ack");
+    assert.equal(store.getTask(conversationId).pendingReplies.length, 1);
+    const ctx = JSON.parse(await prompt()).hookSpecificOutput;
+    assert.equal(ctx.hookEventName, "UserPromptSubmit");
+    assert.match(ctx.additionalContext, /Fixture result prompt-reply/);
+    assert.deepEqual(actions, ["peek_pending", "ack_pending"]);
+    assert.equal(store.getTask(conversationId).pendingReplies.length, 0);
+    assert.equal(await prompt(), "", "a later prompt does not inject the acknowledged reply");
+
+    // A tab can wake but never submit a prompt. Its first live maintenance tick must write a user frame and ack.
+    await seed("maintenance-reply");
+    assert.equal(await startup("resume"), "");
+    assert.equal((await ctrl.runMaintenanceTick()).redelivered, 0);
+    const peerPipe = testPipePath();
+    const frames = [];
+    const peer = net.createServer((socket) => {
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => frames.push(chunk));
+    });
+    await new Promise((resolve, reject) => { peer.once("error", reject); peer.listen(peerPipe, resolve); });
+    try {
+      fs.writeFileSync(path.join(dir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: sid,
+        hostSessionId, status: "idle", messagingSocketPath: peerPipe, entrypoint: "claude-desktop-3p" }));
+      fs.writeFileSync(peerKeyPath(process.pid, peerPipe, dir), JSON.stringify({ peerToken: "fixture-peer-key" }));
+      assert.equal((await ctrl.runMaintenanceTick()).redelivered, 1);
+      assert.equal(store.getTask(conversationId).pendingReplies.length, 0);
+      assert.equal((await ctrl.runMaintenanceTick()).redelivered, 0);
+    } finally {
+      await new Promise((resolve) => peer.close(resolve));
+    }
+    const [auth, frame] = frames.join("").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(auth, { type: "auth", token: "fixture-peer-key" });
+    assert.equal(frame.type, "user");
+    assert.equal(frame.msg_id, "maintenance-reply");
+    assert.match(frame.message.content, /<cross-session-message[\s\S]*Fixture result maintenance-reply/);
+  } finally {
+    await server.close();
+  }
+
+  await seed("offline-reply");
+  assert.equal(await startup("startup"), "");
+  assert.match(JSON.parse(await prompt()).hookSpecificOutput.additionalContext, /Fixture result offline-reply/);
+  assert.equal(store.getTask(conversationId).pendingReplies.length, 1, "offline prompt fallback is read-only");
 });
 
 test("MCP stdio server speaks newline-delimited JSON-RPC and negotiates supported protocol versions", async (t) => {
@@ -2041,9 +2126,11 @@ test("persistent Codex exec, mutual-exclusion peek vs Relay, same-desktop Codex 
   let failAgyA = false;
   let resolveExecCompletion;
   let ctrl;
+  let relayClock = Date.now();
 
   ctrl = createBridgeController({
     env: { ...process.env, AGENT_BATON_STATE_DIR: dir },
+    nowFn: () => relayClock,
     store: new TaskStore(tasksFile),
     runAgentApi: async (subArgs) => {
       if (subArgs[0] === "new-conversation") {
@@ -2168,7 +2255,8 @@ test("persistent Codex exec, mutual-exclusion peek vs Relay, same-desktop Codex 
     });
     assert.equal(ack.acked, 1);
 
-    // After poll ack, Relay STILL gets 0 jobs!
+    // After poll ack, a later isolated single claim still gets no jobs.
+    relayClock += 60_001;
     const relayAfterAck = await ctrl.handleAction("codex_relay_receive", { relayThreadId: "relay-1", waitSec: 0 });
     assert.equal(relayAfterAck.jobs.length, 0);
   } finally {
@@ -3235,7 +3323,7 @@ test("replies follow a Claude tab whose CLI session id changed and wait for hibe
     assert.equal(ctrl.store.getCodexTask(codexTid).pendingReplies.length, 0);
     assert.match(deliveries.at(-1).text, /CODEX_DONE/);
 
-    // 3. A tab whose record shows up only later: its SessionStart (peek_pending + host id) adopts replies sent to OLD2.
+    // 3. A tab whose record shows up only later: its prompt hook (peek_pending + host id) adopts replies sent to OLD2.
     live = [desk(OLD2, HOST2)];
     await ctrl.handleAction("new_task", { prompt: "second", cwd: "E:\\Research", claudeSessionId: OLD2 });
     live = [];

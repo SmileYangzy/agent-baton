@@ -359,19 +359,22 @@ test("K: Relay waits are 240 seconds in continuous mode and unchanged in single-
   const plugin = JSON.parse(fs.readFileSync(path.join(ROOT, "codex-plugin/.mcp.json"), "utf8"));
   assert.ok(plugin.mcpServers.baton.tool_timeout_sec > 240);
   const relayTool = fs.readFileSync(path.join(ROOT, "codex-plugin/scripts/codex-mcp.mjs"), "utf8");
-  assert.match(relayTool, /const timeoutMs = Number\(waitSec\) <= 10 \? .* : 260_000/);
+  const receiveTool = relayTool.split('name: "bridge_receive",')[1].split('name: "bridge_ack_relay",')[0];
+  assert.match(receiveTool, /\}, \{ timeoutMs: 260_000 \}\);/);
 });
 
-test("K: Broker applies the continuous wait to the first poll and wakes on new work", async (t) => {
+test("M: Broker promotes a repeated empty short poll, wakes on work, and resets after work or a gap", async (t) => {
   const f = setup(t);
+  const clock = Date.now();
+  f.advanceTo(clock);
   const actualSetTimeout = globalThis.setTimeout;
   const waits = [];
   let parked;
   const waiting = new Promise((resolve) => { parked = resolve; });
   t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
-    if ([5000, 60_000, 240_000].includes(ms)) {
+    if (ms === 10_000 || ms === 240_000) {
       waits.push(ms);
-      if (waits.length === 3) {
+      if (waits.length === 2) {
         parked();
         return actualSetTimeout(fn, 5000, ...args);
       }
@@ -379,13 +382,41 @@ test("K: Broker applies the continuous wait to the first poll and wakes on new w
     }
     return actualSetTimeout(fn, ms, ...args);
   });
-  const wait = (waitSec) => f.call("codex_relay_receive", { relayThreadId: RELAY, waitSec });
-  for (const n of [60, 5]) assert.equal((await wait(n)).timedOut, true);
-  const pending = wait(60);
-  await waiting.promise;
-  await f.dispatch();
-  assert.equal((await pending).jobs.length, 1);
-  assert.deepEqual(waits, [240_000, 5000, 240_000]);
+  const wait = () => f.call("codex_relay_receive", { relayThreadId: RELAY, waitSec: 10 });
+  assert.deepEqual(await wait(), { relayOnline: true, jobs: [], timedOut: true });
+  const pending = wait();
+  await waiting;
+  const created = await f.dispatch();
+  assert.equal(created.relayWoken, true);
+  assert.deepEqual((await pending).jobs.map((job) => job.deliveryId), [created.deliveryId]);
+  assert.equal((await wait()).timedOut, true);
+  f.advanceTo(clock + 60_001);
+  assert.equal((await wait()).timedOut, true);
+  assert.deepEqual(waits, [10_000, 240_000, 10_000, 10_000]);
+});
+
+test("M: zero-second empty claims are tracked, and disconnect or takeover clears the old Relay state", async (t) => {
+  const f = setup(t);
+  const timers = [];
+  const actualSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms === 240_000) {
+      timers.push(ms);
+      return actualSetTimeout(fn, 1, ...args);
+    }
+    return actualSetTimeout(fn, ms, ...args);
+  });
+  assert.equal((await f.receive()).timedOut, false);
+  assert.equal((await f.receive()).timedOut, true, "an immediate empty claim also promotes the next call");
+  const abort = new AbortController();
+  abort.abort();
+  assert.equal((await f.ctrl.handleAction("codex_relay_receive", { relayThreadId: RELAY, waitSec: 0 }, { signal: abort.signal })).disconnected, true);
+  assert.equal((await f.receive()).timedOut, false, "a disconnected owner starts fresh");
+  const replacement = "55555555-5555-4555-8555-555555555555";
+  assert.equal((await f.call("codex_relay_receive", { relayThreadId: replacement, waitSec: 0, takeover: true })).timedOut, false);
+  assert.equal((await f.call("codex_relay_receive", { relayThreadId: replacement, waitSec: 0 })).timedOut, true);
+  assert.equal((await f.call("codex_relay_receive", { relayThreadId: RELAY, waitSec: 0, takeover: true })).timedOut, false);
+  assert.deepEqual(timers, [240_000, 240_000]);
 });
 
 function writeSessionMeta(f, cwd) {
