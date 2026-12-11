@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -3491,6 +3491,166 @@ test("Codex exec takes the brief on stdin and mirrors its event stream to files;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("H: no-reply exec resumes record completion and errors without dispatching notices", async (t) => {
+  const dir = tempDir("baton-no-reply-exec-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tid = "14141414-1414-4414-8414-141414141414";
+  const origin = "15151515-1515-4515-8515-151515151515";
+  const rolloutPath = path.join(dir, "rollout.jsonl");
+  const deliveries = [];
+  const launches = [];
+  const store = new TaskStore(path.join(dir, "tasks.json"));
+  const ctrl = createBridgeController({
+    store,
+    env: { ...process.env, AGENT_BATON_STATE_DIR: dir },
+    launchCodexExec: (opts) => {
+      let finish;
+      const completion = new Promise((resolve) => { finish = resolve; });
+      launches.push({ opts, finish });
+      return { threadIdPromise: Promise.resolve(tid), completion, ...codexExecSidecarPaths(opts.outputPath) };
+    },
+    findCodexRollout: async () => ({ rolloutPath, modelProvider: "original-provider" }),
+    lookupServedUsage: ([{ sinceMs }]) => ({ available: true, entries: new Map([[tid, [{ ms: sinceMs, served: "fixture-model", effort: "medium", status: 200 }]]]) }),
+    deliverToClaude: async (sid, text) => { deliveries.push({ sid, text }); return { delivered: true }; },
+    sendSentinel: async (notice) => deliveries.push(notice),
+    listClaudeSessions: () => [],
+    findDesktopSuccessor: () => null,
+    log: () => {},
+  });
+  const send = (extra = {}) => ctrl.handleAction("codex_send_message", {
+    codexThreadId: tid, claudeSessionId: origin, prompt: "Resume test", cwd: dir, mode: "exec", waitForReply: false, ...extra,
+  });
+  const flushCompletion = async () => {
+    // Drain the promise callbacks and the serialized writes they enqueue.
+    await new Promise(setImmediate);
+    await store.mutate(() => {});
+  };
+  await send();
+  launches.at(-1).finish({ outcome: "completed", output: "finished" });
+  await flushCompletion();
+  assert.equal(store.getCodexTask(tid).status, "completed");
+  assert.equal(store.getCodexTask(tid).lastReplySummary, "finished");
+  assert.equal(store.getCodexTask(tid).lastTranscriptPath, rolloutPath);
+  assert.equal(store.getCodexTask(tid).lastServed.primary.served, "fixture-model");
+  assert.deepEqual(deliveries, []);
+
+  await send();
+  const older = launches.at(-1);
+  await send();
+  older.finish({ outcome: "completed", output: "stale" });
+  await flushCompletion();
+  assert.equal((await ctrl.runMaintenanceTick()).execReconciled, 0, "the newer live exec still owns its turn");
+  launches.at(-1).finish({ outcome: "error", error: "resume failed" });
+  await flushCompletion();
+  const row = store.getCodexTask(tid);
+  assert.equal(row.status, "error");
+  assert.equal(row.lastError, "resume failed");
+  assert.equal(row.lastReplySummary, "resume failed");
+  assert.equal(row.lastDeliveredTurnSeq, 0);
+  assert.equal(launches.at(-1).opts.modelProvider, "original-provider");
+  assert.equal((await ctrl.runMaintenanceTick()).execReconciled, 0);
+  assert.deepEqual(deliveries, []);
+
+  await send({ waitForReply: true });
+  launches.at(-1).finish({ outcome: "completed", output: "send to origin" });
+  await flushCompletion();
+  assert.equal((await ctrl.runMaintenanceTick()).execReconciled, 0);
+  assert.equal(deliveries.filter((entry) => entry.sid === origin).length, 1);
+  assert.equal(store.getCodexTask(tid).lastDeliveredTurnSeq, 4);
+});
+
+test("H: maintenance recovers a dead no-reply exec from its stderr exactly once", async (t) => {
+  const dir = tempDir("baton-no-reply-recovery-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pid = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    child.once("error", reject);
+    child.once("exit", () => resolve(child.pid));
+  });
+  const tid = "16161616-1616-4616-8616-161616161616";
+  const outputPath = path.join(dir, "cdx-fixture-turn2.md");
+  const { eventsPath, stderrPath } = codexExecSidecarPaths(outputPath);
+  const error = "thread/resume failed: Cannot change this thread's model provider from 'original' to 'different' on resume";
+  fs.writeFileSync(eventsPath, "");
+  fs.writeFileSync(stderrPath, `${error}\n`);
+  const store = new TaskStore(path.join(dir, "tasks.json"));
+  await store.mutate((draft) => {
+    draft.codexTasks[tid] = { taskId: "cdx-fixture", codexThreadId: tid, mode: "exec", pid, outputPath, eventsPath, stderrPath,
+      status: "running", awaitingReply: false, turnSeq: 2, lastDeliveredTurnSeq: 1, lastError: null,
+      replyTarget: { kind: "claude", sessionId: "17171717-1717-4717-8717-171717171717" } };
+  });
+  const rolloutPath = path.join(dir, "rollout.jsonl");
+  const notices = [];
+  const ctrl = createBridgeController({ store, env: { ...process.env, AGENT_BATON_STATE_DIR: dir },
+    findCodexRollout: async () => ({ rolloutPath }), lookupServedUsage: () => ({ available: false }),
+    sendSentinel: async (...args) => notices.push(args), deliverToClaude: async (...args) => notices.push(args), log: () => {} });
+  assert.equal((await ctrl.runMaintenanceTick()).execReconciled, 1);
+  const row = store.getCodexTask(tid);
+  assert.equal(row.status, "error");
+  assert.equal(row.lastError, error);
+  assert.equal(row.lastReplySummary, error);
+  assert.equal(row.lastTranscriptPath, rolloutPath);
+  assert.equal(row.lastDeliveredTurnSeq, 1);
+  assert.equal((await ctrl.runMaintenanceTick()).execReconciled, 0);
+  assert.deepEqual(store.getCodexTask(tid), row);
+  assert.deepEqual(notices, []);
+});
+
+test("I: metadata reads the rollout header and resume pins only a valid provider", async (t) => {
+  const { readCodexSessionMeta } = await import("../shared/codex-hygiene.mjs");
+  const dir = tempDir("baton-resume-provider-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tid = "18181818-1818-4818-8818-181818181818";
+  const rolloutPath = path.join(dir, "rollout.jsonl");
+  const header = (attrs) => JSON.stringify({ type: "session_meta", payload: { id: tid, cwd: dir, ...attrs } }) + "\r\n";
+  fs.writeFileSync(rolloutPath, header({ model_provider: "fixture-provider_01" }) + "not a valid later record");
+  assert.deepEqual(readCodexSessionMeta(rolloutPath, tid), { modelProvider: "fixture-provider_01", cwd: dir });
+  assert.equal(readCodexSessionMeta(rolloutPath, "19191919-1919-4919-8919-191919191919"), null);
+  fs.writeFileSync(rolloutPath, header({ model_provider: "unsafe\nvalue" }));
+  assert.equal(readCodexSessionMeta(rolloutPath, tid).modelProvider, null);
+  fs.writeFileSync(rolloutPath, "{\"type\":\"session_meta\"");
+  assert.equal(readCodexSessionMeta(rolloutPath, tid), null);
+
+  const fake = path.join(dir, "codex.cjs");
+  fs.writeFileSync(fake, `console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(process.argv.slice(2))}}));`);
+  for (const [resumeThreadId, modelProvider, expected] of [
+    [tid, "fixture-provider_01", 'model_provider="fixture-provider_01"'],
+    [tid, "true", 'model_provider="true"'],
+    [tid, "wrong=value", null],
+    [tid, "bad\n", null],
+    [tid, "a".repeat(65), null],
+    [tid, null, null],
+    [null, "fixture-provider_01", null],
+  ]) {
+    const run = launchPersistentCodexExec({ resumeThreadId, modelProvider, cwd: dir, prompt: "OK",
+      outputPath: path.join(dir, "result.md"), codexExe: process.execPath, codexExePrefixArgs: [fake] });
+    const res = await run.completion;
+    assert.equal(res.outcome, "completed");
+    const args = JSON.parse(res.output);
+    assert.deepEqual(args.filter((arg) => arg.startsWith("model_provider=")), expected ? [expected] : []);
+    if (expected) assert.equal(args[args.indexOf(expected) - 1], "-c");
+  }
+});
+
+test("J: install.ps1 and scripts/*.ps1 parse in Windows PowerShell", { skip: process.platform !== "win32" }, (t) => {
+  const parseScript = `
+    $ErrorActionPreference = 'Stop'
+    $files = @(Get-Item -LiteralPath install.ps1) + @(Get-ChildItem -LiteralPath scripts -Filter '*.ps1' -File -Recurse)
+    foreach ($file in $files) {
+      $tokens = $null
+      $parseErrors = $null
+      [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
+      if ($parseErrors) { $parseErrors | ForEach-Object { Write-Output ($file.Name + ': ' + $_.Message) }; exit 1 }
+    }
+    Write-Output ('Parsed ' + $files.Count + ' file(s) on ' + $PSVersionTable.PSVersion)
+  `;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", parseScript], { cwd: REPO_ROOT, encoding: "utf8", windowsHide: true });
+  if (result.error?.code === "ENOENT") return t.skip("Windows PowerShell is not installed");
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /Parsed \d+ file\(s\) on 5\.1\./);
 });
 
 test("bridge-started Codex runs use the standard service tier unless Fast is explicitly requested", async () => {
