@@ -6,6 +6,33 @@ param(
   [switch]$ForceRestart
 )
 
+# Windows PowerShell can bootstrap the installer, but prefer PowerShell 7 when available.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+  $pwsh = (Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  if (-not $pwsh -and $env:LOCALAPPDATA) {
+    $localPwsh = Join-Path $env:LOCALAPPDATA "Programs\PowerShell\7\pwsh.exe"
+    if (Test-Path -LiteralPath $localPwsh -PathType Leaf) { $pwsh = $localPwsh }
+  }
+  if ($pwsh) {
+    $hostArgs = @('-NoProfile')
+    $processPolicy = Get-ExecutionPolicy -Scope Process
+    if ($processPolicy -ne 'Undefined') {
+      $hostArgs += @('-ExecutionPolicy', [string]$processPolicy)
+    }
+    $forwardArgs = @(foreach ($entry in $PSBoundParameters.GetEnumerator()) {
+      if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
+        if ($entry.Value.IsPresent) { "-$($entry.Key)" }
+        else { '-{0}:$false' -f $entry.Key }
+      } else {
+        "-$($entry.Key)"
+        [string]$entry.Value
+      }
+    })
+    & $pwsh @hostArgs -File $PSCommandPath @forwardArgs
+    exit $LASTEXITCODE
+  }
+}
+
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -28,11 +55,23 @@ function Sync-SharedFolder([string]$TargetPluginDir) {
   Copy-Item -LiteralPath $SharedSrc -Destination $dest -Recurse
 }
 
+function Invoke-NativeCapture([string]$Executable, [string[]]$Arguments, [string]$InputText) {
+  # Windows PowerShell turns redirected native stderr into error records, even for successful commands.
+  # Keep those records for the caller and let its explicit exit-code check decide what to do.
+  if ($PSVersionTable.PSVersion.Major -lt 7) { $ErrorActionPreference = "Continue" }
+  if ($PSBoundParameters.ContainsKey("InputText")) {
+    $InputText | & $Executable @Arguments 2>&1
+  } else {
+    & $Executable @Arguments 2>&1
+  }
+}
+
 function Find-CodexExe {
   if ($env:AGENT_BATON_CODEX_EXE -and (Test-Path -LiteralPath $env:AGENT_BATON_CODEX_EXE)) {
     return $env:AGENT_BATON_CODEX_EXE
   }
-  $winApps = Join-Path ($env:ProgramFiles ? $env:ProgramFiles : "C:\Program Files") "WindowsApps"
+  $programFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { "C:\Program Files" }
+  $winApps = Join-Path $programFiles "WindowsApps"
   if (Test-Path -LiteralPath $winApps) {
     $cand = Get-ChildItem -Path $winApps -Directory -Filter "OpenAI.Codex_*" -ErrorAction SilentlyContinue |
       ForEach-Object { Join-Path $_.FullName "app\resources\codex.exe" } |
@@ -175,7 +214,7 @@ import('$protoUrl').then(async (m) => {
   }
 });
 "@
-  $shutErr = $shutScript | & $NodeExe --input-type=module - 2>&1
+  $shutErr = Invoke-NativeCapture $NodeExe @("--input-type=module", "-") -InputText $shutScript
   if ($LASTEXITCODE -eq 42) {
     throw "Atomic idle check refused shutdown: $($shutErr -join ' '). Re-run with -ForceRestart to override."
   }
@@ -236,7 +275,7 @@ if (-not $SkipClaude) {
     }
   }
 
-  $uninstallOut = & $claudeExe plugin uninstall agent-baton@agent-baton --scope user 2>&1
+  $uninstallOut = Invoke-NativeCapture $claudeExe @("plugin", "uninstall", "agent-baton@agent-baton", "--scope", "user")
   if ($LASTEXITCODE -ne 0 -and ($uninstallOut -join "`n") -notmatch 'not installed|not found|does not exist') {
     Write-Warning "Pre-install uninstall exited $LASTEXITCODE`: $($uninstallOut -join ' ')"
   }
@@ -254,16 +293,16 @@ if (-not $SkipCodex) {
     Write-Warning "codex.exe not found; skipping Codex plugin installation."
   } else {
     Write-Host "  Using Codex CLI: $codexExe"
-    $mpOut = & $codexExe plugin marketplace add $RepoRoot 2>&1
+    $mpOut = Invoke-NativeCapture $codexExe @("plugin", "marketplace", "add", $RepoRoot)
     if ($LASTEXITCODE -ne 0 -and ($mpOut -join "`n") -notmatch 'already') {
       throw "codex plugin marketplace add failed (exit $LASTEXITCODE): $($mpOut -join ' ')"
     }
-    $rmPluginOut = & $codexExe plugin remove agent-baton@agent-baton 2>&1
+    $rmPluginOut = Invoke-NativeCapture $codexExe @("plugin", "remove", "agent-baton@agent-baton")
     $rmExit = $LASTEXITCODE
     if ($rmExit -ne 0 -and ($rmOutText = ($rmPluginOut -join "`n")) -notmatch 'not installed|not found|does not exist') {
       Write-Warning "Pre-install codex plugin remove exited $rmExit`: $($rmPluginOut -join ' ')"
     }
-    $addPluginOut = & $codexExe plugin add agent-baton@agent-baton 2>&1
+    $addPluginOut = Invoke-NativeCapture $codexExe @("plugin", "add", "agent-baton@agent-baton")
     $addExit = $LASTEXITCODE
     # Codex keeps one cache folder per installed version; while Codex Desktop is open it holds the loaded one.
     $codexCacheRoot = Join-Path $CodexHome "plugins\cache\agent-baton\agent-baton"

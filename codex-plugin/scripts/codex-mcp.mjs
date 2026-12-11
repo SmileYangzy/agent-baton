@@ -564,7 +564,7 @@ const toolDefs = [
     inputSchema: {
       type: "object",
       properties: {
-        wait_sec: { type: "integer", minimum: 0, maximum: 240, description: "Bounded silent IPC wait seconds (default 240 = 4 min with 0 LLM tokens spent while waiting)." },
+        wait_sec: { type: "integer", minimum: 0, maximum: 240, description: "Optional. Use 0–10 seconds for a single claim. Broker sets all continuous waits to 240 seconds and returns as soon as work arrives." },
         max_jobs: { type: "integer", minimum: 1, maximum: 20, description: "Max jobs to claim per poll (default 5)." },
         takeover: { type: "boolean", description: "Set true ONLY to explicitly replace a dead previous Relay tab." },
         relay_thread_id: { type: "string", description: "Optional override when _meta.threadId is absent." },
@@ -574,7 +574,7 @@ const toolDefs = [
     handler: async (args, ctx) => {
       const { codexThreadId } = resolveCodexOrigin({ codex_thread_id: args.relay_thread_id }, ctx);
       const waitSec = args.wait_sec === undefined ? 240 : args.wait_sec;
-      // Broker may extend continuous polls to 180 seconds after repeated empty returns.
+      // Allow extra IPC time above the Broker's fixed 240-second continuous wait.
       const timeoutMs = Number(waitSec) <= 10 ? (Number(waitSec) + 20) * 1000 : 260_000;
       return await callBridge("codex_relay_receive", {
         relayThreadId: codexThreadId || null,
@@ -593,7 +593,7 @@ const toolDefs = [
         delivery_id: { type: "string", description: "Job deliveryId from bridge_receive." },
         ok: { type: "boolean", description: "true if succeeded (default), false if failed." },
         codex_thread_id: { type: "string", description: "Required for create_thread when ok=true: the newly created Codex Desktop thread ID." },
-        codex_project_path: { type: "string", description: "Local Codex project path selected for a successful create_thread (may be an ancestor of the task cwd)." },
+        codex_project_path: { type: "string", description: "Optional project root hint for create_thread. Broker uses it only when the new thread's rollout is not yet available." },
         error: { type: "string", description: "Error message when ok=false." },
         retry: { type: "boolean", description: "Optional: when ok=false on a needs_reconcile job confirmed not executed, re-queue for dispatch." },
         force_reconcile: { type: "boolean", description: "Optional: allow reconciling a needs_reconcile job from a replacement Relay tab." },

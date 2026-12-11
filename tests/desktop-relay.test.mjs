@@ -349,31 +349,70 @@ test("F: running desktop task status includes gateway calls after thread binding
   assert.equal(row.observedEffort, "xhigh");
 });
 
-test("G: relay receives use bounded adaptive waits and preserve the single-claim wait", async () => {
+test("K: Relay waits are 240 seconds in continuous mode and unchanged in single-claim mode", async () => {
   const { codexRelayWaitSeconds } = await import("../shared/codex-relay.mjs");
-  for (const [requested, empties, expected] of [[5, 0, 5], [10, 4, 10], [60, 0, 60], [60, 1, 60], [60, 2, 180], [220, 3, 220], [999, 3, 240], [undefined, 0, 240]]) {
-    assert.equal(codexRelayWaitSeconds(requested, empties), expected);
+  for (const [requested, expected] of [[0, 0], [5, 5], [10, 10], [11, 240], [60, 240], [220, 240], [999, 240], [undefined, 240]]) {
+    assert.equal(codexRelayWaitSeconds(requested), expected);
   }
   const skill = fs.readFileSync(path.join(ROOT, "codex-plugin/skills/baton-relay/SKILL.md"), "utf8");
   assert.match(skill, /低推理/);
-  assert.match(skill, /wait_sec: 240/);
+  const plugin = JSON.parse(fs.readFileSync(path.join(ROOT, "codex-plugin/.mcp.json"), "utf8"));
+  assert.ok(plugin.mcpServers.baton.tool_timeout_sec > 240);
+  const relayTool = fs.readFileSync(path.join(ROOT, "codex-plugin/scripts/codex-mcp.mjs"), "utf8");
+  assert.match(relayTool, /const timeoutMs = Number\(waitSec\) <= 10 \? .* : 260_000/);
 });
 
-test("G: Broker extends the third consecutive empty Relay wait and resets on work", async (t) => {
+test("K: Broker applies the continuous wait to the first poll and wakes on new work", async (t) => {
   const f = setup(t);
   const actualSetTimeout = globalThis.setTimeout;
   const waits = [];
+  let parked;
+  const waiting = new Promise((resolve) => { parked = resolve; });
   t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
-    if ([5000, 60_000, 180_000].includes(ms)) {
+    if ([5000, 60_000, 240_000].includes(ms)) {
       waits.push(ms);
+      if (waits.length === 3) {
+        parked();
+        return actualSetTimeout(fn, 5000, ...args);
+      }
       return actualSetTimeout(fn, 1, ...args);
     }
     return actualSetTimeout(fn, ms, ...args);
   });
   const wait = (waitSec) => f.call("codex_relay_receive", { relayThreadId: RELAY, waitSec });
-  for (const n of [60, 60, 60, 5]) assert.equal((await wait(n)).timedOut, true);
+  for (const n of [60, 5]) assert.equal((await wait(n)).timedOut, true);
+  const pending = wait(60);
+  await waiting.promise;
   await f.dispatch();
-  assert.equal((await wait(60)).jobs.length, 1);
-  assert.equal((await wait(60)).timedOut, true);
-  assert.deepEqual(waits, [60_000, 60_000, 180_000, 5000, 60_000]);
+  assert.equal((await pending).jobs.length, 1);
+  assert.deepEqual(waits, [240_000, 5000, 240_000]);
 });
+
+function writeSessionMeta(f, cwd) {
+  fs.writeFileSync(f.rolloutPath, JSON.stringify({ type: "session_meta", payload: { id: TID, cwd } }) + "\n");
+}
+
+test("K: ACK needs no project hint when the rollout is available", async (t) => {
+  const f = setup(t);
+  writeSessionMeta(f, "E:\\Project");
+  const created = await f.dispatch({ cwd: "E:\\Project\\nested" });
+  await f.bind(created);
+  const { task } = await f.call("codex_task_status", { taskId: created.taskId });
+  assert.equal(task.codexProjectPath, "E:\\Project");
+  assert.equal(task.cwd, "E:\\Project\\nested");
+});
+
+for (const via of ["hook", "maintenance"]) {
+  test(`K: ${via} backfills the project and replaces a differing ACK hint`, async (t) => {
+    const logs = [];
+    const f = setup(t, { log: (msg) => logs.push(msg) });
+    await f.bind(await f.dispatch(), { codexProjectPath: "E:\\Wrong" });
+    assert.equal(f.store.getCodexTask(TID).codexProjectPath, "E:\\Wrong");
+    writeSessionMeta(f, "E:\\Project");
+    if (via === "hook") await f.stop("first", "answer");
+    else await f.ctrl.runMaintenanceTick();
+    assert.equal(f.store.getCodexTask(TID).codexProjectPath, "E:\\Project");
+    await f.ctrl.runMaintenanceTick();
+    assert.equal(logs.filter((msg) => msg.includes("E:\\Wrong") && msg.includes("E:\\Project")).length, 1);
+  });
+}

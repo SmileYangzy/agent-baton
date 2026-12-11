@@ -2,10 +2,9 @@ import fs from "node:fs";
 
 export const CODEX_RELAY_MAX_WAIT_SEC = 240;
 
-export function codexRelayWaitSeconds(requested, emptyReturns) {
-  const wait = requested === undefined ? CODEX_RELAY_MAX_WAIT_SEC : Math.max(0, Math.min(Number(requested) || 0, CODEX_RELAY_MAX_WAIT_SEC));
-  // Short, explicit single-claim calls should not inherit continuous-mode backoff.
-  return wait > 10 && emptyReturns >= 2 ? Math.max(180, wait) : wait;
+export function codexRelayWaitSeconds(requested = CODEX_RELAY_MAX_WAIT_SEC) {
+  const wait = Math.max(0, Number(requested) || 0);
+  return wait > 10 ? CODEX_RELAY_MAX_WAIT_SEC : wait;
 }
 
 const TOOL = "(?:\\b(?:codex\\s+)?exec\\b|\\b(?:shell|powershell|edge|terminal|CLI|command[- ]line|scripts?|external browsers?)\\b|命令行|终端|脚本|外部浏览器)";
