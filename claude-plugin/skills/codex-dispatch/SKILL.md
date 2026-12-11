@@ -21,14 +21,16 @@ description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in b
       "claude_session_id": "${CLAUDE_SESSION_ID}"
     }
     ```
-  - 含 `requires`（`"iab" | "chrome" | "desktop_control" | "human_takeover"`）或 `mode: "desktop_relay"` 时，Broker **严格走 Codex 桌面端 Relay**，**绝不偷偷降级到 `codex exec`**（因为外部 `codex exec` 无 Electron 浏览器宿主权限）。
+  - 含 `requires`（`"iab" | "chrome" | "desktop_control" | "human_takeover"`）或 `mode: "desktop_relay"` 时，Broker 通过 Codex 桌面端 Relay 派单；Relay 离线时留在队列。这里说的是 Broker 的派发模式，不限制线程内的 `exec` 或 shell 工具。
   - 若返回 `status: "waiting_for_desktop"`，提示用户在 Codex 桌面端开一个聊天标签页、在底部聊天框输入 `$baton-relay` 即可自动接单并在完成后通过 Stop hook 回报本会话。
   - 若 Codex 执行中调用了 `bridge_mark_waiting_for_user`（需要人工登录/2FA/验证码），本会话会收到暂停提示，等用户处理完后 Codex 会继续执行并在最终结束时自动回传结果。
 
 - **纯代码 / 文本 / 持久化线程任务**（无需内置浏览器）：
-  - 直接调用 `codex_new_task({ prompt, cwd, model: "gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`，自动启动持久化 `codex exec --json` 创建可追问的真实 Codex 线程，完成后自动回报。
+  - 直接调用 `codex_new_task({ prompt, cwd, model: "gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`。默认优先使用在线的 Relay，否则用持久化 `codex exec --json`；两种方式均创建可追问、自动回报的 Codex 线程。
   - `model` 写你的 Codex 能用的模型名；经网关转发、需要供应商前缀时写成 `<provider>/gpt-6.2-sol` 的形式。不传 `model` 时用 `~/.codex/config.toml` 里的默认模型。
   - 速度档默认是标准档（`service_tier: "default"`），即使用户在 VS Code / 桌面端 Codex 里开了 Fast 也不会跟着走；只有用户明确要 Fast 时才传 `service_tier: "priority"`。档位只对 exec 生效，desktop_relay 与 queue 由 Codex 桌面端自己的设置决定。
+
+**任务书**：`requires` 只声明最低所需能力，不是工具白名单。不要另加 shell、脚本、Edge 或其他浏览器禁令；如果需要用户已有的登录态，可让 Codex 使用用户的 Edge。批量任务记录失败项并继续处理其他项，不写“首个失败就停”。`cwd` 填实际工作目录，Relay 会匹配最近的上级 Codex 项目。收到 `briefWarnings` 时按原句检查是否误限工具；收到 Stop hook 信任提醒时，请用户在 Codex 中信任该 hook。
 
 ## 2. 追问、查状态与读历史
 

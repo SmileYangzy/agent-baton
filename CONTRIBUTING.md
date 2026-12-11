@@ -47,6 +47,11 @@ To try a change in the real apps, run `pwsh -File .\install.ps1`. It syncs `shar
 - Code comments and commit messages are in English. Text that the assistants or users see may be English or Chinese; if you add one, consider adding the other.
 - Update `CHANGELOG.md` under an `Unreleased` heading.
 
+## Post-install release checks
+
+- [ ] Run `node scripts/check-codex-hook.mjs`. If it reports anything other than `trusted`, approve the Agent Baton Stop hook in Codex Desktop and rerun the check. The installer does not approve it for you.
+- [ ] Start `$baton-relay` in Codex Desktop. In a separate disposable, untracked Codex thread, send one message to initialize it and copy its thread ID. Run `node scripts/e2e-desktop-relay.mjs <nested-task-cwd> <disposable-codex-origin-thread-id>` using an existing directory whose nearest registered local Codex project is an ancestor, not the same directory. Check for `PASS`, the elapsed time and `reply source: hook`, and confirm the completion report reached only the disposable thread. `reply source: rollout` proves fallback delivery but does not verify the hook path.
+
 ## Code of conduct
 
 Be kind, assume good intent, and keep discussions about the work.

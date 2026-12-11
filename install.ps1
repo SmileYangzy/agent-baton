@@ -380,6 +380,19 @@ console.log(updated ? "updated_existing" : "appended_new");
   Remove-Item Env:AGENT_BATON_INSTALL_HOOKS_PATH, Env:AGENT_BATON_INSTALL_NODE_EXE, Env:AGENT_BATON_INSTALL_STOP_SCRIPT -ErrorAction SilentlyContinue
   if ($LASTEXITCODE -ne 0) { throw "Failed to patch $hooksPath" }
   Write-Host "  Updated $hooksPath ($hookRes; other hooks and config.toml untouched)"
+
+  # Query only. Codex must record the user's own approval; never set hook trust here.
+  try {
+    $trust = & $NodeExe (Join-Path $RepoRoot "scripts\check-codex-hook.mjs") --json $RepoRoot $CodexHome | ConvertFrom-Json
+  } catch {
+    $trust = $null
+  }
+  if ($trust.trustStatus -eq "trusted") {
+    Write-Host "  Agent Baton Codex Stop hook is trusted."
+  } else {
+    $trustStatus = if ($trust.trustStatus) { $trust.trustStatus } else { "unknown" }
+    Write-Warning "Agent Baton Codex Stop hook trust: $trustStatus. Open Codex Desktop and trust the Agent Baton Stop hook in the hook review prompt (or in Settings > Hooks). Then rerun: node scripts/check-codex-hook.mjs"
+  }
 }
 
 Write-Host "`nAgent Baton installation complete! Next steps:"

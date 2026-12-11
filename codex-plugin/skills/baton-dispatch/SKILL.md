@@ -33,7 +33,8 @@ description: Dispatch tasks from Codex to Claude Desktop (Opus/Sonnet) or Antigr
 
 ## 3. 执行外部派来的 IAB / Chrome / Computer Use 任务时的人工接管
 
-如果本线程是由 Claude 或 Antigravity 经 Agent Baton 派来执行浏览器/桌面控制任务的：
+如果本线程是由 Claude 或 Antigravity 经 Agent Baton 派来执行浏览器/桌面控制任务的，桌面 Relay 是 Broker 的派发方式，不影响线程内的 `exec` 或 shell 工具。`requires` 只说明最低所需能力；不要自行禁止脚本、Edge 或其他浏览器。任务需要用户已有的登录态时，可以用用户的 Edge。批量任务逐项记下失败，继续处理其他项。任务指定的 `cwd` 是实际工作目录，即使 Relay 匹配的是上级 Codex 项目，也按指定目录工作。
+
 1. 遇到 **登录墙、2FA、CAPTCHA、付款或人工决策** 时，**先调用**：
    ```
    bridge_mark_waiting_for_user({ reason: "login_required", message: "请在内置浏览器完成登录后告诉我继续" })

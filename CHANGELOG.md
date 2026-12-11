@@ -9,6 +9,8 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 - `model_check` argument on dispatch tools targeting Codex or Claude, and the `AGENT_BATON_MODEL_CHECK=0` environment variable to turn the check off.
 
 ### Changed
+- Codex Desktop Relay now reports Stop hook trust, recovers missing completions from the local rollout, and forwards user-initiated follow-ups to the original sender. It routes nested working directories through the nearest registered local project and backs off repeated idle polls.
+- Codex status and model verification now count desktop-created main requests without treating generated thread titles as evidence of the served model.
 - Native Antigravity replies use Antigravity metadata to warn when the actual model differs from the request, without asking for a self-report or looking up the gateway.
 - **Review council models are configurable.** The default council line-up and Codex members without a model now read `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_COUNCIL_CODEX_MODEL` and `AGENT_BATON_DEFAULT_CODEX_MODEL`. Without them they use the bare model ids `claude-opus-5-5`, `gpt-6.2-astra` and `gpt-6.2-sol` instead of gateway-specific route names. Set the variables if your gateway needs its own names; see [docs/configuration.md](docs/configuration.md#review-council-models).
 - Tool descriptions, skills and tests use neutral model examples.
@@ -28,7 +30,7 @@ First public release.
   - Antigravity tasks open as normal sidebar conversations.
   - Codex tasks run as resumable `codex exec` threads, or as native Codex Desktop threads through the Codex relay tab (`$baton-relay`).
   - Claude tasks run as background sessions, or as sidebar sessions through a Claude relay tab (`bridge_relay_tab`).
-- **Built-in browser and Computer Use.** Tasks that need them always go to Codex Desktop and are never downgraded to the CLI. `bridge_mark_waiting_for_user` pauses at login walls and CAPTCHAs.
+- **Built-in browser and Computer Use.** The broker dispatches tasks that need them through Codex Desktop, without restricting tools inside the spawned thread. `bridge_mark_waiting_for_user` pauses at login walls and CAPTCHAs.
 - **Blind review councils** across model families, with one combined report.
 - **Main-controller handoff** between apps (`agy_handoff`, `handoff_to_claude`, `rebind_tasks`). Handoff briefs carry the previous lead's raw log, an exported conversation skeleton and a checklist.
 - **Transcript tools.** Read, page, search and export Antigravity conversations; read Claude sessions and Codex threads.

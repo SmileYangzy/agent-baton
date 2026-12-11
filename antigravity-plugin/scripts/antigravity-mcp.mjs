@@ -407,7 +407,7 @@ startMcpStdioServer({
     },
     {
       name: "codex_new_task",
-      description: "Dispatch a task from Antigravity Desktop to Codex. Capability-based routing (mode='auto'): plain code/text tasks launch persistent `codex exec --json`; tasks declaring requires=['iab'|'chrome'|'desktop_control'|'human_takeover'] or mode='desktop_relay' route strictly to Codex Desktop Relay so the spawned Codex Desktop thread inherits Electron's native built-in browser / Computer Use access (never downgraded to exec).",
+      description: "Dispatch a task from Antigravity Desktop to Codex. Auto mode prefers the Codex Desktop Relay, otherwise dispatches plain tasks with persistent `codex exec --json`. Desktop mode or requires=['iab'|'chrome'|'desktop_control'|'human_takeover'] keeps dispatch on the native Desktop path and queues jobs while Relay is offline. This dispatch choice does not restrict the spawned thread's shell/exec tools.",
       inputSchema: {
         type: "object",
         properties: {

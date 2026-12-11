@@ -644,7 +644,8 @@ export function summarizeServedEntries(entries, { sinceMs = null, untilMs = null
   let firstMs = null;
   let lastMs = null;
   for (const e of inWin) {
-    const scope = e.subagent ? "subagent" : (e.kind ? `kind:${e.kind}` : "main");
+    const isMain = !e.kind || e.kind === "agent_created_thread";
+    const scope = e.subagent ? "subagent" : (isMain ? "main" : `kind:${e.kind}`);
     if (scope === "main") mainRequests += 1;
     else if (scope === "subagent") subagentRequests += 1;
     else auxiliaryRequests += 1;
@@ -660,7 +661,9 @@ export function summarizeServedEntries(entries, { sinceMs = null, untilMs = null
     groups.set(key, g);
   }
   const sorted = [...groups.values()].sort((a, b) => (a.scope === "main" ? 0 : 1) - (b.scope === "main" ? 0 : 1) || b.count - a.count);
-  const primary = sorted.find((g) => g.scope === "main" && g.served) || sorted.find((g) => g.served) || null;
+  // Auxiliary calls may be listed as context, but aren't evidence of the thread's model.
+  const primary = sorted.find((g) => g.scope === "main" && g.served && g.okCount > 0)
+    || sorted.find((g) => g.scope === "main" && g.served) || null;
   return {
     requests: inWin.length,
     ok,
