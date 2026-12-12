@@ -305,7 +305,7 @@ export function findClaudeMemoryDir(cwd, env = process.env) {
   return null;
 }
 
-export const PROJECT_MEMORY_TOOL_DESCRIPTION = "Locate the current project handoff (HANDOFF_NOW.md, or HANDOFF.md only if absent), the mapped Claude MEMORY.md index, and topic names. Returns absolute paths and bounded previews. Use the local file reader on files[].path for the full text, in sections through the end of the file if needed; truncated content is not the full document.";
+export const PROJECT_MEMORY_TOOL_DESCRIPTION = "Locate handoff files, the mapped Claude MEMORY.md index, and topic names. Read currentHandoffPath first (HANDOFF_NOW.md, or HANDOFF.md only if absent); history is optional. Returns absolute paths and bounded previews. Use the local file reader on files[].path for the full text, in sections through the end of the file if needed; truncated content is not the full document.";
 export const HANDOFF_FILE_INPUT_DESCRIPTION = "Optional handoff document path. Prefer an absolute path; relative paths resolve against the target project cwd, not the receiver's launch directory. If omitted, look for HANDOFF_NOW.md in the target project, then HANDOFF.md only if it is absent.";
 
 export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.env } = {}) {
@@ -325,6 +325,7 @@ export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.e
   const maxChars = Math.max(500, Math.min(Number(maxCharsPerFile) || 6000, 24000));
   const files = [];
   const unavailableFiles = [];
+  const currentHandoffPath = resolveProjectHandoffPath(resolvedCwd);
   const readOne = (kind, filePath) => {
     try {
       const st = fs.statSync(filePath);
@@ -337,6 +338,7 @@ export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.e
       files.push({
         kind,
         path: filePath,
+        ...(kind !== "claude_memory" ? { handoffRole: filePath === currentHandoffPath ? "current" : "history" } : {}),
         bytes: st.size,
         mtime: st.mtime.toISOString(),
         truncated,
@@ -348,8 +350,11 @@ export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.e
     }
   };
 
-  const handoffPath = resolveProjectHandoffPath(resolvedCwd);
-  if (handoffPath) readOne(path.basename(handoffPath) === "HANDOFF_NOW.md" ? "handoff_now" : "handoff", handoffPath);
+  // Preserve the original files[] order and count without confusing the historical file with current state.
+  for (const [kind, name] of [["handoff_now", "HANDOFF_NOW.md"], ["handoff", "HANDOFF.md"]]) {
+    const file = path.join(resolvedCwd, name);
+    if (!isMissingLocalEntry(file)) readOne(kind, file);
+  }
 
   const memMatch = findClaudeMemoryDir(resolvedCwd, env);
   const matchedClaudeMemoryDir = memMatch?.dir || null;
@@ -372,7 +377,8 @@ export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.e
   const claudeWorkspaceTrust = inspectClaudeWorkspaceTrust(resolvedCwd, env);
   return {
     cwd: resolvedCwd,
-    readGuidance: "For the full handoff or memory index, open files[].path with your local file reader. Read in sections through the end of the file if needed. A preview (truncated: true) is not the full text. For more topic names, list claudeMemoryDir locally.",
+    currentHandoffPath,
+    readGuidance: "Read currentHandoffPath first; history is for reference only, never a substitute for an unreadable current document. For the full handoff or memory index, open files[].path with your local file reader. Read in sections through the end of the file if needed. A preview (truncated: true) is not the full text. For more topic names, list claudeMemoryDir locally.",
     foundCount: files.length,
     files,
     unavailableFiles,

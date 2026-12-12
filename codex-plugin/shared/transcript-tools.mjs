@@ -761,11 +761,14 @@ const HANDOFF_PATH_RE = /`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z]:[\\
 const HANDOFF_NAME_RE = /^HANDOFF(?:_NOW)?\.md$/i;
 const HANDOFF_NOW_NAME_RE = /^HANDOFF_NOW\.md$/i;
 
-function handoffPathFromBrief(texts) {
+function handoffPathFromBrief(cwd, texts) {
+  if (!cwd) return null;
   for (const text of texts) {
     for (const match of String(text || "").matchAll(HANDOFF_PATH_RE)) {
       const candidate = match.slice(1).find(Boolean);
       if (!path.isAbsolute(candidate) || !HANDOFF_NAME_RE.test(path.basename(candidate))) continue;
+      const relative = path.relative(cwd, path.dirname(candidate));
+      if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
       const selected = resolveProjectHandoffPath(path.dirname(candidate));
       if (selected) return selected;
     }
@@ -791,7 +794,7 @@ export function inspectHandoffChecklist({ cwd = null, handoffFile = null, texts 
   const explicit = typeof handoffFile === "string" && handoffFile.trim();
   const selected = explicit
     ? resolveProjectHandoffPath(cwd, explicit)
-    : handoffPathFromBrief(texts) || resolveProjectHandoffPath(cwd);
+    : resolveProjectHandoffPath(cwd) || handoffPathFromBrief(cwd, texts);
   const isNow = selected && HANDOFF_NOW_NAME_RE.test(path.basename(selected));
   const doc = inspectLocalDocument(selected, { readText: isNow });
   const handoffDocument = { path: doc.path, status: doc.status };

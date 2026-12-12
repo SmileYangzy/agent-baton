@@ -84,11 +84,11 @@ The Codex tools pick up the current thread id automatically from each call, so y
 
 ## Project memory and handoffs
 
-Pass the absolute target project directory as `cwd`, even if the receiving app launches in a trusted parent. `read_project_memory` looks for `HANDOFF_NOW.md` there and uses `HANDOFF.md` only if the first name is absent. The nearest mapped Claude `MEMORY.md` can live in a parent workspace. An unreadable file is not counted as read. No tool grants access to a new directory.
+Pass the absolute target project directory as `cwd`, even if the receiving app launches in a trusted parent. `read_project_memory` lists both readable files. Read `currentHandoffPath` first: `HANDOFF_NOW.md` there, or `HANDOFF.md` only if the first name is absent. A file with `handoffRole: "history"` is optional background, not a substitute for an unreadable current file. The nearest mapped Claude `MEMORY.md` can live in a parent workspace. An unreadable file is not counted as read. No tool grants access to a new directory.
 
 `files[].path` is absolute. Open it with a local file reader and read to the end in sections if necessary. `contentKind: "preview"` and `truncated: true` mean `content` is incomplete. The preview limit is 6,000 UTF-16 units per file by default (`max_chars_per_file`: 500–24,000). `topicalMemoryFiles` lists up to 60 names. When `topicalMemoryFilesTruncated` is true, list `claudeMemoryDir` locally for all `topicalMemoryFileCount` names; null means the listing failed.
 
-For `agy_handoff` and `handoff_to_claude`, an explicit `handoff_file` wins. Relative paths resolve against `cwd`. Without one, use the current document in the target project. `handoffAppendix.handoffDocument` gives the path and status. Report missing or unreadable files rather than treating a summary as the document. Tasks that do not need a handoff file can proceed without one.
+For `agy_handoff` and `handoff_to_claude`, an explicit `handoff_file` wins. Relative paths resolve against `cwd`. Without one, use the current document in the target project. Only if neither file exists may a brief identify a document in a nested project. `handoffAppendix.handoffDocument` gives the path and status. Report missing or unreadable files rather than treating a summary as the document. Tasks that do not need a handoff file can proceed without one.
 
 ## Long replies and takeover notices
 

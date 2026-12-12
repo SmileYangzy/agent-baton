@@ -3216,8 +3216,8 @@ export function createBridgeController({
               outgoingId: isCodexOrigin ? originCodexThreadId : originSessionId,
               cwd: payload.cwd || matched?.folders?.[0] || null,
               handoffFile: payload.handoffFile || null,
-              // A formal packet may mention stale paths in its history or summary. Only infer from plain dispatches.
-              texts: payload.summary === undefined ? [prompt] : [],
+              // In an empty container, consider the new summary but never paths from the packet’s earlier turns.
+              texts: [payload.summary ?? prompt],
             })
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
@@ -4391,7 +4391,7 @@ export function createBridgeController({
               outgoingId: isCodexOrigin ? originCodexThreadId : originAgyId,
               cwd: payload.cwd ? cwd : null,
               handoffFile: payload.handoffFile || null,
-              texts: payload.summary === undefined ? [prompt] : [],
+              texts: [payload.summary ?? prompt],
             })
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
