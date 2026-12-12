@@ -6,6 +6,7 @@ import { readTasksSnapshot } from "../shared/store.mjs";
 import { findDesktopRecordByHostId } from "../shared/desktop-sessions.mjs";
 
 let raw = "";
+process.stdin.setEncoding("utf8");
 for await (const chunk of process.stdin) raw += chunk;
 
 let payload = null;

@@ -4,6 +4,7 @@ import path from "node:path";
 import { callBridge, getStopSpoolDir } from "../shared/protocol.mjs";
 
 let raw = "";
+process.stdin.setEncoding("utf8");
 for await (const chunk of process.stdin) raw += chunk;
 
 let payload = null;
