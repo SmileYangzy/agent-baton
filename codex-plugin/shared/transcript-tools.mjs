@@ -11,6 +11,8 @@ import {
   formatAgyToolCalls,
   getHomeDir,
   getStateDir,
+  isMissingLocalEntry,
+  resolveProjectHandoffPath,
   splitAgyUserInput,
 } from "./protocol.mjs";
 import { isCodexSystemBoilerplate } from "./codex-hygiene.mjs";
@@ -753,11 +755,55 @@ export function detectHandoffIntent({ explicit = undefined, autoNotify = true, t
   return { handoff: false, reason: null };
 }
 
-const HANDOFF_PATH_RE = /[A-Za-z]:[\\/][^\s"'`<>|?*，。；：（）()【】]*?HANDOFF(?:_NOW)?\.md/gi;
+// Keep existing bare Windows references and accept delimited paths containing spaces. Only conventional
+// handoff names are inferred from a brief: custom documents must come through the explicit handoff_file field.
+const HANDOFF_PATH_RE = /`([^`\r\n]+)`|"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z]:[\\/][^\s"'`<>|?*，。；：（）()【】]*?HANDOFF(?:_NOW)?\.md\b)/gi;
+const HANDOFF_NAME_RE = /^HANDOFF(?:_NOW)?\.md$/i;
+const HANDOFF_NOW_NAME_RE = /^HANDOFF_NOW\.md$/i;
+
+function handoffPathFromBrief(cwd, texts) {
+  if (!cwd) return null;
+  for (const text of texts) {
+    for (const match of String(text || "").matchAll(HANDOFF_PATH_RE)) {
+      const candidate = match.slice(1).find(Boolean);
+      if (!path.isAbsolute(candidate) || !HANDOFF_NAME_RE.test(path.basename(candidate))) continue;
+      const relative = path.relative(cwd, path.dirname(candidate));
+      if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+      const selected = resolveProjectHandoffPath(path.dirname(candidate));
+      if (selected) return selected;
+    }
+  }
+  return null;
+}
+
+function inspectLocalDocument(filePath, { readText = false } = {}) {
+  if (!filePath) return { path: null, status: "not_found" };
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return { path: filePath, status: "unreadable" };
+    let text;
+    if (readText) text = fs.readFileSync(filePath, "utf8");
+    else fs.closeSync(fs.openSync(filePath, "r"));
+    return { path: filePath, status: "available", mtimeMs: st.mtimeMs, text };
+  } catch {
+    return { path: filePath, status: isMissingLocalEntry(filePath) ? "missing" : "unreadable" };
+  }
+}
 
 export function inspectHandoffChecklist({ cwd = null, handoffFile = null, texts = [], stageStartMs = null, env = process.env } = {}) {
-  const mem = findClaudeMemoryDir(cwd, env) || (handoffFile ? findClaudeMemoryDir(path.dirname(String(handoffFile)), env) : null);
-  const memory = { dir: mem?.dir || null, root: mem?.root || null, files: 0, latest: null, updatedSinceStage: [] };
+  const explicit = typeof handoffFile === "string" && handoffFile.trim();
+  const selected = explicit
+    ? resolveProjectHandoffPath(cwd, explicit)
+    : resolveProjectHandoffPath(cwd) || handoffPathFromBrief(cwd, texts);
+  const isNow = selected && HANDOFF_NOW_NAME_RE.test(path.basename(selected));
+  const doc = inspectLocalDocument(selected, { readText: isNow });
+  const handoffDocument = { path: doc.path, status: doc.status };
+  const mem = findClaudeMemoryDir(cwd, env) || (explicit && selected ? findClaudeMemoryDir(path.dirname(selected), env) : null);
+  const memory = { dir: mem?.dir || null, root: mem?.root || null, index: { path: null, status: "not_found" }, files: 0, latest: null, updatedSinceStage: [] };
+  if (memory.dir) {
+    const index = inspectLocalDocument(path.join(memory.dir, "MEMORY.md"));
+    memory.index = { path: index.path, status: index.status };
+  }
   if (memory.dir) {
     let names = [];
     try { names = fs.readdirSync(memory.dir).filter((n) => n.toLowerCase().endsWith(".md")); } catch {}
@@ -771,33 +817,17 @@ export function inspectHandoffChecklist({ cwd = null, handoffFile = null, texts 
     if (since !== null) memory.updatedSinceStage = st.filter((s) => s.mtimeMs >= since);
   }
 
-  const candidates = [];
-  const add = (p) => {
-    if (!p) return;
-    const abs = path.resolve(String(p));
-    if (!candidates.some((c) => c.toLowerCase() === abs.toLowerCase())) candidates.push(abs);
-  };
-  const toNow = (p) => (/handoff_now\.md$/i.test(p) ? p : path.join(path.dirname(p), "HANDOFF_NOW.md"));
-  if (handoffFile) add(toNow(path.resolve(String(handoffFile))));
-  for (const t of texts) {
-    for (const m of String(t || "").matchAll(HANDOFF_PATH_RE)) add(toNow(m[0]));
+  const handoffNow = { path: null, mtimeMs: null, hardLimitsLine: null, userDecisionsLine: null };
+  if (isNow && doc.status === "available") {
+    handoffNow.path = doc.path;
+    handoffNow.mtimeMs = doc.mtimeMs;
+    doc.text.split(/\r?\n/).forEach((line, i) => {
+      if (!/^\s{0,3}#{1,6}\s/.test(line)) return;
+      if (handoffNow.hardLimitsLine === null && /投稿硬限/.test(line)) handoffNow.hardLimitsLine = i + 1;
+      if (handoffNow.userDecisionsLine === null && /用户定案/.test(line)) handoffNow.userDecisionsLine = i + 1;
+    });
   }
-  if (cwd) add(path.join(String(cwd), "HANDOFF_NOW.md"));
-  const handoffNow = { path: null, mtimeMs: null, hardLimitsLine: null, userDecisionsLine: null, candidates };
-  for (const c of candidates) {
-    try {
-      if (!fs.existsSync(c) || !fs.statSync(c).isFile()) continue;
-      handoffNow.path = c;
-      handoffNow.mtimeMs = fs.statSync(c).mtimeMs;
-      fs.readFileSync(c, "utf8").split(/\r?\n/).forEach((line, i) => {
-        if (!/^\s{0,3}#{1,6}\s/.test(line)) return;
-        if (handoffNow.hardLimitsLine === null && /投稿硬限/.test(line)) handoffNow.hardLimitsLine = i + 1;
-        if (handoffNow.userDecisionsLine === null && /用户定案/.test(line)) handoffNow.userDecisionsLine = i + 1;
-      });
-      break;
-    } catch {}
-  }
-  return { memory, handoffNow };
+  return { memory, handoffNow, handoffDocument };
 }
 
 export function formatHandoffChecklist(check, { stageStartMs = null } = {}) {
@@ -805,6 +835,12 @@ export function formatHandoffChecklist(check, { stageStartMs = null } = {}) {
   const memDir = check?.memory?.dir;
   lines.push(`1. 本阶段教训是否已写入共享记忆目录 ${memDir ? `\`${memDir}${path.sep}\`` : "（没找到工作目录对应的 Claude 项目记忆目录 ~/.claude/projects/<编码路径>/memory/）"}？`);
   if (memDir) {
+    const index = check.memory.index;
+    if (index.status === "available") {
+      lines.push(`   - 共享记忆索引：用本地文件读取工具打开绝对路径 \`${index.path}\`，需要时分段读到文件末尾。`);
+    } else {
+      lines.push(`   - 共享记忆索引：\`${index.path}\` ${index.status === "missing" ? "未找到" : "不可读"}。`);
+    }
     const since = toMs(stageStartMs);
     if (since !== null) {
       const updated = check.memory.updatedSinceStage || [];
@@ -820,7 +856,7 @@ export function formatHandoffChecklist(check, { stageStartMs = null } = {}) {
     }
   }
   lines.push("2. 投稿硬限与用户定案是否在项目 `HANDOFF_NOW.md` 的固定段里？");
-  const h = check?.handoffNow || { candidates: [] };
+  const h = check.handoffNow;
   if (h.path) {
     const found = [];
     const missing = [];
@@ -831,20 +867,28 @@ export function formatHandoffChecklist(check, { stageStartMs = null } = {}) {
     if (missing.length) parts.push(`缺少${missing.join("与")}段标题`);
     lines.push(`   - 自动检查：\`${h.path}\`（${formatBeijingTime(h.mtimeMs, { style: "short" })} 更新）${parts.join("，")}。`);
   } else {
-    const tried = (h.candidates || []).slice(0, 4).map((c) => `\`${c}\``).join("、");
-    lines.push(`   - 自动检查：没找到 HANDOFF_NOW.md${tried ? `（查过：${tried}）` : ""}。不是投稿课题可忽略此项。`);
+    lines.push("   - 自动检查：未核对 HANDOFF_NOW.md 的固定段。若是投稿课题，请核实当前交接文档；其他任务可忽略此项。");
   }
   return lines.join("\n");
 }
 
-export function formatHandoffAppendix({ outgoingLabel, rawLogPath = null, rawBytes = null, skeleton = null, skeletonError = null, readHint = "", checklistText = "" } = {}) {
-  const lines = ["### 交棒附录（Agent Baton 自动附加）", `- 上一任主控：${outgoingLabel}`];
+export function formatHandoffAppendix({ outgoingLabel, handoffDocument, rawLogPath = null, rawBytes = null, skeleton = null, skeletonError = null, readHint = "", checklistText = "" } = {}) {
+  const lines = ["### 交棒附录（Agent Baton 自动附加）"];
+  if (handoffDocument?.status === "available") {
+    lines.push(`- 当前交接文档：\`${handoffDocument.path}\`。先用本地文件读取工具按此绝对路径完整读取（UTF-8），需要时分段读到文件末尾；不要按当前启动目录重解相对路径。`);
+    lines.push("- 交棒说明、最近轮次预览、骨架和原始日志只提供历史背景，不能替代当前交接文档。");
+  } else if (handoffDocument?.path) {
+    lines.push(`- 当前交接文档：\`${handoffDocument.path}\` ${handoffDocument.status === "missing" ? "未找到" : "不可读"}。请核实目标项目的文件路径或读取权限；历史摘要不能替代该文件。`);
+  } else {
+    lines.push("- 未提供且未找到当前交接文档。若此任务应有交接文档，请先核实目标项目路径；无需交接文档的任务可继续核对工作区。");
+  }
+  lines.push(`- 上一任主控：${outgoingLabel}`);
   lines.push(rawLogPath
     ? `- 原始日志（含全部工具输出）：\`${rawLogPath}\`${rawBytes ? `（${formatBytes(rawBytes)}）` : ""}`
     : "- 原始日志：未找到（交棒时没定位到上一任的日志文件）");
   if (skeleton?.path) {
     lines.push(`- 完整对话骨架（用户输入全文 + 主控回复正文，${formatCharCount(skeleton.contentChars)}）：\`${skeleton.path}\``);
-    lines.push(`- 接手后先把骨架从头到尾读一遍；要查工具输出等细节时，${readHint || "直接检索原始日志"}。`);
+    lines.push(`- 核对当前交接文档后，再把骨架从头到尾读一遍；要查工具输出等细节时，${readHint || "直接检索原始日志"}。`);
   } else {
     lines.push(`- 完整对话骨架：未生成${skeletonError ? `（${skeletonError}）` : ""}，请直接读原始日志。`);
   }

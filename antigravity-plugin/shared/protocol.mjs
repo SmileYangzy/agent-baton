@@ -18,11 +18,18 @@ export const BRIDGE_VERSION = "1.0.0";
 export const BRIDGE_BUILD = "1.0.0";
 export const DEFAULT_MODEL = "gemini-4-neon-xhigh";
 export const MAX_IPC_BYTES = 4 * 1024 * 1024;
+export const MAX_REPLY_CHARS = 6000;
+
+// Retain original whitespace for long replies that may be saved verbatim. Short messages keep their legacy trim.
+export function stopMessage(value, limit = MAX_REPLY_CHARS) {
+  if (typeof value !== "string" || !value.trim()) return "";
+  return value.length > limit ? value : value.trim();
+}
 
 // Models the review council picks when the caller leaves them out. The built-in values are bare model ids; set the
 // variables to route through a gateway (for example with a provider prefix such as "provider/gpt-6.2-sol").
 export const FALLBACK_CODEX_MODEL = "gpt-6.2-sol";
-export const FALLBACK_COUNCIL_CODEX_MODEL = "gpt-6.2-astra";
+export const FALLBACK_COUNCIL_CODEX_MODEL = "gpt-6.3-astra";
 export const FALLBACK_COUNCIL_CLAUDE_MODEL = "claude-opus-5-5";
 
 function readModelEnv(env, name, fallback) {
@@ -251,19 +258,44 @@ export async function ensureBrokerRunning({ pipePath = getBridgePipePath(), env 
   return false;
 }
 
+// lstat distinguishes a missing name from an unreadable entry or a dangling link.
+export function isMissingLocalEntry(filePath) {
+  try {
+    fs.lstatSync(filePath);
+    return false;
+  } catch (err) {
+    return err.code === "ENOENT";
+  }
+}
+
+export function resolveProjectHandoffPath(cwd, explicitPath = null) {
+  const requested = typeof explicitPath === "string" ? explicitPath.trim() : "";
+  if (requested && path.isAbsolute(requested)) return path.normalize(requested);
+  if (!cwd) return null;
+  if (requested) return path.resolve(cwd, requested);
+  const primary = path.resolve(cwd, "HANDOFF_NOW.md");
+  if (!isMissingLocalEntry(primary)) return primary;
+  const legacy = path.resolve(cwd, "HANDOFF.md");
+  return isMissingLocalEntry(legacy) ? null : legacy;
+}
+
 // Map a workspace directory (or its nearest parent, up to 6 levels) to Claude's project memory dir
 // (~/.claude/projects/<encoded path>/memory containing MEMORY.md). Returns { dir, root } or null.
 export function findClaudeMemoryDir(cwd, env = process.env) {
   if (!cwd || typeof cwd !== "string") return null;
-  const claudeProjectsRoot = getClaudeProjectsDir(env);
+  const claudeProjectsRoot = path.resolve(getClaudeProjectsDir(env));
   if (!fs.existsSync(claudeProjectsRoot)) return null;
   let probe = path.resolve(cwd.trim());
   for (let depth = 0; depth < 6; depth++) {
     const encoded = probe.replace(/[\\/]+$/, "").replace(/[:\\/]/g, "-");
     if (encoded && encoded !== "." && encoded !== "..") {
       const memDir = path.join(claudeProjectsRoot, encoded, "memory");
-      if (fs.existsSync(path.join(memDir, "MEMORY.md"))) {
+      try {
+        fs.lstatSync(path.join(memDir, "MEMORY.md"));
         return { dir: memDir, root: probe };
+      } catch (err) {
+        // Do not reveal a different workspace's index when the intended one cannot be inspected.
+        if (err.code !== "ENOENT") return null;
       }
     }
     const parent = path.dirname(probe);
@@ -273,8 +305,11 @@ export function findClaudeMemoryDir(cwd, env = process.env) {
   return null;
 }
 
+export const PROJECT_MEMORY_TOOL_DESCRIPTION = "Locate handoff files, the mapped Claude MEMORY.md index, and topic names. Read currentHandoffPath first (HANDOFF_NOW.md, or HANDOFF.md only if absent); history is optional. Returns absolute paths and bounded previews. Use the local file reader on files[].path for the full text, in sections through the end of the file if needed; truncated content is not the full document.";
+export const HANDOFF_FILE_INPUT_DESCRIPTION = "Optional handoff document path. Prefer an absolute path; relative paths resolve against the target project cwd, not the receiver's launch directory. If omitted, look for HANDOFF_NOW.md in the target project, then HANDOFF.md only if it is absent.";
+
 export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.env } = {}) {
-  if (!cwd || typeof cwd !== "string") {
+  if (typeof cwd !== "string" || !cwd.trim()) {
     throw new Error("cwd is required for read_project_memory");
   }
   const resolvedCwd = path.resolve(cwd.trim());
@@ -289,47 +324,64 @@ export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.e
   }
   const maxChars = Math.max(500, Math.min(Number(maxCharsPerFile) || 6000, 24000));
   const files = [];
+  const unavailableFiles = [];
+  const currentHandoffPath = resolveProjectHandoffPath(resolvedCwd);
   const readOne = (kind, filePath) => {
     try {
-      if (!fs.existsSync(filePath)) return;
       const st = fs.statSync(filePath);
-      if (!st.isFile()) return;
+      if (!st.isFile()) {
+        unavailableFiles.push({ kind, path: filePath, status: "unreadable" });
+        return;
+      }
       const raw = fs.readFileSync(filePath, "utf8");
       const truncated = raw.length > maxChars;
       files.push({
         kind,
         path: filePath,
+        ...(kind !== "claude_memory" ? { handoffRole: filePath === currentHandoffPath ? "current" : "history" } : {}),
         bytes: st.size,
         mtime: st.mtime.toISOString(),
         truncated,
-        content: truncated ? `${raw.slice(0, maxChars)}\n\n... [truncated ${raw.length - maxChars} chars]` : raw,
+        contentKind: truncated ? "preview" : "full",
+        content: truncated ? `${raw.slice(0, maxChars)}\n\n... [truncated ${raw.length - maxChars} chars; read the absolute path for the full file]` : raw,
       });
-    } catch {}
+    } catch {
+      unavailableFiles.push({ kind, path: filePath, status: isMissingLocalEntry(filePath) ? "missing" : "unreadable" });
+    }
   };
 
-  readOne("handoff_now", path.join(resolvedCwd, "HANDOFF_NOW.md"));
-  readOne("handoff", path.join(resolvedCwd, "HANDOFF.md"));
+  // Preserve the original files[] order and count without confusing the historical file with current state.
+  for (const [kind, name] of [["handoff_now", "HANDOFF_NOW.md"], ["handoff", "HANDOFF.md"]]) {
+    const file = path.join(resolvedCwd, name);
+    if (!isMissingLocalEntry(file)) readOne(kind, file);
+  }
 
-  // Map cwd (or nearest parent workspace) to Claude's project memory/MEMORY.md cleanly.
   const memMatch = findClaudeMemoryDir(resolvedCwd, env);
   const matchedClaudeMemoryDir = memMatch?.dir || null;
   const matchedClaudeMemoryRoot = memMatch?.root || null;
+  const topicLimit = 60;
   let topicalMemoryFiles = [];
+  let topicalMemoryFileCount = matchedClaudeMemoryDir ? null : 0;
   if (matchedClaudeMemoryDir) {
     readOne("claude_memory", path.join(matchedClaudeMemoryDir, "MEMORY.md"));
     try {
-      topicalMemoryFiles = fs.readdirSync(matchedClaudeMemoryDir)
-        .filter((f) => f.endsWith(".md") && f !== "MEMORY.md")
-        .sort()
-        .slice(0, 60);
+      const names = fs.readdirSync(matchedClaudeMemoryDir, { withFileTypes: true })
+        .filter((f) => !f.isDirectory() && f.name.endsWith(".md") && f.name !== "MEMORY.md")
+        .map((f) => f.name)
+        .sort();
+      topicalMemoryFileCount = names.length;
+      topicalMemoryFiles = names.slice(0, topicLimit);
     } catch {}
   }
 
   const claudeWorkspaceTrust = inspectClaudeWorkspaceTrust(resolvedCwd, env);
   return {
     cwd: resolvedCwd,
+    currentHandoffPath,
+    readGuidance: "Read currentHandoffPath first; history is for reference only, never a substitute for an unreadable current document. For the full handoff or memory index, open files[].path with your local file reader. Read in sections through the end of the file if needed. A preview (truncated: true) is not the full text. For more topic names, list claudeMemoryDir locally.",
     foundCount: files.length,
     files,
+    unavailableFiles,
     claudeMemoryDir: matchedClaudeMemoryDir,
     claudeMemoryRoot: matchedClaudeMemoryRoot,
     trustedClaudeCwd: claudeWorkspaceTrust.trusted
@@ -337,6 +389,8 @@ export function readProjectMemory({ cwd, maxCharsPerFile = 6000, env = process.e
       : (claudeWorkspaceTrust.trustedAncestor || null),
     claudeWorkspaceTrust,
     topicalMemoryFiles,
+    topicalMemoryFileCount,
+    topicalMemoryFilesTruncated: topicalMemoryFileCount === null ? null : topicalMemoryFileCount > topicLimit,
   };
 }
 
@@ -913,13 +967,16 @@ export function readClaudeTranscriptLastAssistant(transcriptPath, { minLineIndex
         if (obj.type !== "assistant") continue;
         const content = obj.message?.content;
         if (typeof content === "string" && content.trim()) {
-          lastText = content.trim();
+          lastText = stopMessage(content);
         } else if (Array.isArray(content)) {
           const parts = content
             .filter((c) => c && typeof c === "object" && c.type === "text" && typeof c.text === "string")
-            .map((c) => c.text.trim())
-            .filter(Boolean);
-          if (parts.length > 0) lastText = parts.join("\n");
+            .map((c) => c.text)
+            .filter((text) => text.trim());
+          if (parts.length > 0) {
+            const joined = parts.join("\n");
+            lastText = joined.length > MAX_REPLY_CHARS ? joined : parts.map((text) => text.trim()).join("\n");
+          }
         }
       } catch {}
     }
@@ -1034,7 +1091,7 @@ export function readTranscriptInfo(transcriptPath, { minStepIndex = -1 } = {}) {
           latestReply = {
             stepIndex: step,
             model: obj.model || lastModel || null,
-            content: obj.content.trim(),
+            content: stopMessage(obj.content),
             createdAt: obj.created_at || null,
           };
         }

@@ -29,7 +29,9 @@ description: Dispatch tasks from Codex to Claude Desktop (Opus/Sonnet) or Antigr
 
 ## 2. 读取跨端共享项目记忆
 
-接手已有项目时，先调用 `read_project_memory({ cwd })` 一次性读取该项目的 `HANDOFF_NOW.md`、`HANDOFF.md` 与对应 Claude `MEMORY.md` 索引。
+接手时调用 `read_project_memory({ cwd })`：按目标子项目的 `cwd` 定位 `HANDOFF_NOW.md`（仅在不存在时用 `HANDOFF.md`）和映射的 `MEMORY.md`。`truncated: true` 表示只有预览；用本地工具按 `files[].path` 绝对路径完整读取，必要时分段读到末尾。主题名未列完时，继续列取 `claudeMemoryDir`。
+
+交给 Claude 主控时用 `handoff_to_claude`，传目标项目目录和可选的 `handoff_file` 绝对路径。历史预览不能替代当前交接文件。
 
 ## 3. 执行外部派来的 IAB / Chrome / Computer Use 任务时的人工接管
 

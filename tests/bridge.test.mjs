@@ -38,6 +38,7 @@ import {
 import { TaskStore } from "../shared/store.mjs";
 import {
   detectHandoffIntent,
+  inspectHandoffChecklist,
   labelTurnTitle,
   scanMagpieUsage,
   summarizeServedEntries,
@@ -1377,6 +1378,7 @@ test("back-to-back council_start orchestrates parallel agy + codex + claude memb
     assert.equal(started.members.length, 3);
     assert.equal(codexCalls.length, 1);
     assert.equal(codexCalls[0].attachments[0].kind, "image");
+    assert.equal(codexCalls[0].model, "provider/gpt-6.2-astra");
 
     // 1st member finishes (neon) -> no wakeup yet!
     const r1 = await ctrl.handleAction("stop_event", { conversationId: neonCid, transcriptPath: neonTp, modelName: "gemini-4-neon-xhigh", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
@@ -1522,7 +1524,7 @@ test("council default models come from AGENT_BATON_* variables and fall back to 
 
   const unset = await runCouncils({});
   assert.deepEqual(unset.claude, [[FALLBACK_COUNCIL_CLAUDE_MODEL, "xhigh"]]);
-  assert.deepEqual(unset.codex, [[FALLBACK_COUNCIL_CODEX_MODEL, "medium"], [FALLBACK_CODEX_MODEL, "xhigh"]]);
+  assert.deepEqual(unset.codex, [["gpt-6.3-astra", "medium"], [FALLBACK_CODEX_MODEL, "xhigh"]]);
 
   // runCodexCouncilMember called without a model passes the variable (or the fallback) to `codex exec -m`.
   // A stand-in "codex" (node running a script named `exec` in the working folder) records its arguments.
@@ -2210,10 +2212,13 @@ test("read_project_memory and Codex MCP stdio authoritative _meta.threadId enfor
 
   let mcpChild;
   try {
-    // 1. read_project_memory finds HANDOFF_NOW.md, HANDOFF.md, AND parent workspace Claude MEMORY.md!
+    // 1. Prefer HANDOFF_NOW.md to stale HANDOFF.md, while still finding the parent Claude MEMORY.md.
     const mem = await ctrl.handleAction("read_project_memory", { cwd: subProj });
     assert.equal(mem.foundCount, 3);
     assert.deepEqual(mem.files.map((f) => f.kind), ["handoff_now", "handoff", "claude_memory"]);
+    assert.equal(mem.currentHandoffPath, path.join(subProj, "HANDOFF_NOW.md"));
+    assert.equal(mem.files[1].handoffRole, "history");
+    assert.equal(mem.files[1].content, "# Handoff\nFull context.\n");
     assert.deepEqual(mem.topicalMemoryFiles, ["topic_a.md"]);
     await assert.rejects(() => ctrl.handleAction("read_project_memory", { cwd: path.join(dir, "does-not-exist") }), /not found/i);
 
@@ -2282,6 +2287,251 @@ test("read_project_memory and Codex MCP stdio authoritative _meta.threadId enfor
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("project memory and formal handoff provide full-file paths through all three MCP servers", async (t) => {
+  const dir = tempDir("baton-handoff-paths-");
+  const parent = path.join(dir, "研究 工作区");
+  const project = path.join(parent, "论文 项目");
+  const claudeProjects = path.join(dir, "claude-projects");
+  const memoryDir = path.join(claudeProjects, parent.replace(/[:\\/]/g, "-"), "memory");
+  const brainDir = path.join(dir, "brain");
+  const handoff = path.join(project, "HANDOFF_NOW.md");
+  const memoryIndex = path.join(memoryDir, "MEMORY.md");
+  const longText = (end) => ("中间内容仅用于测试。\n".repeat(3000) + end + "\n");
+  const handoffText = longText("## 用户定案：文件末尾证据");
+  const memoryText = longText("## 索引末尾条目");
+  fs.mkdirSync(project, { recursive: true });
+  fs.mkdirSync(memoryDir, { recursive: true });
+  fs.writeFileSync(handoff, handoffText, "utf8");
+  fs.writeFileSync(path.join(project, "HANDOFF.md"), "stale child handoff", "utf8");
+  fs.writeFileSync(path.join(parent, "HANDOFF_NOW.md"), "different parent project", "utf8");
+  fs.writeFileSync(memoryIndex, memoryText, "utf8");
+  for (let i = 0; i < 62; i += 1) {
+    fs.writeFileSync(path.join(memoryDir, `topic-${String(i).padStart(2, "0")}.md`), "fixture", "utf8");
+  }
+  const configPath = path.join(dir, ".claude.json");
+  fs.writeFileSync(configPath, JSON.stringify({ projects: { [parent]: { hasTrustDialogAccepted: true } } }));
+  const brokerPipe = testPipePath();
+  const testEnv = {
+    ...process.env,
+    USERPROFILE: dir,
+    HOME: dir,
+    AGENT_BATON_STATE_DIR: dir,
+    AGENT_BATON_PIPE: brokerPipe,
+    AGENT_BATON_NO_AUTOSTART: "1",
+    AGENT_BATON_CLAUDE_PROJECTS_DIR: claudeProjects,
+    AGENT_BATON_CLAUDE_CONFIG_PATH: configPath,
+    AGENT_BATON_BRAIN_DIR: brainDir,
+    AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "no-usage.jsonl"),
+  };
+  const codexThreadId = "01a24ac5-4444-7777-8888-333333333333";
+  const claudeSessionId = "aaaa1111-2222-4333-8444-555555555555";
+  const agyId = "1cf8e616-35f8-463b-90cd-d04e1135412d";
+  const bgSid = "cccc1111-2222-4333-8444-555555555555";
+  const claudeLog = path.join(path.dirname(memoryDir), `${claudeSessionId}.jsonl`);
+  const codexLog = path.join(dir, "rollout-fixture.jsonl");
+  fs.writeFileSync(claudeLog, JSON.stringify({ type: "user", message: { content: "Earlier turn" } }) + "\n");
+  fs.writeFileSync(codexLog, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Earlier Codex turn" } }) + "\n");
+  const agyLog = path.join(brainDir, agyId, ".system_generated", "logs", "transcript_full.jsonl");
+  fs.mkdirSync(path.dirname(agyLog), { recursive: true });
+  fs.writeFileSync(agyLog, JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Earlier Antigravity turn" }) + "\n");
+  const agyPrompts = [];
+  const claudeLaunches = [];
+  const ctrl = createBridgeController({
+    env: testEnv,
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    runAgentApi: async (args) => {
+      agyPrompts.push(args.at(-1));
+      return { code: 0, timedOut: false, stdout: JSON.stringify({ conversationId: crypto.randomUUID() }), stderr: "" };
+    },
+    spawnClaudeBg: async (opts) => {
+      claudeLaunches.push(opts);
+      return { code: 0, timedOut: false, stdout: `backgrounded · ${bgSid.slice(0, 8)} · fixture`, stderr: "" };
+    },
+    listProjects: () => [{ id: "fixture", name: "Fixture", folders: [parent] }],
+    inspectClaudeTrust: (cwd) => inspectClaudeWorkspaceTrust(cwd, testEnv),
+    listClaudeSessions: () => (claudeLaunches.length ? [{ pid: 1, sessionId: bgSid, cwd: parent, name: "fixture", entrypoint: "cli" }] : []),
+    findClaudeSession: () => null,
+    findCodexRollout: async (id) => (id === codexThreadId ? { rolloutPath: codexLog } : null),
+    maintenanceIntervalMs: 0,
+    log: () => {},
+  });
+  const server = await startBridgeServer({ pipePath: brokerPipe, controller: ctrl, log: () => {} });
+  const clients = [];
+  t.after(async () => {
+    await Promise.all(clients.map((child) => new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      child.once("exit", resolve);
+      child.kill();
+    })));
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const scenarios = [
+    ["claude", "agy_handoff", { claude_session_id: claudeSessionId, handoff_file: "HANDOFF_NOW.md", include_recent_turns: 1, rebind_active_tasks: false }, {}, claudeLog],
+    ["antigravity", "handoff_to_claude", { conversation_id: agyId, mode: "background", allow_trusted_ancestor_cwd: true, rebind_active_tasks: false }, {}, agyLog],
+    ["codex", "handoff_to_claude", { mode: "background", allow_trusted_ancestor_cwd: true, handoff_file: "HANDOFF_NOW.md" }, { threadId: codexThreadId }, codexLog],
+  ];
+  for (const [app, name, args, meta, rawLog] of scenarios) {
+    await t.test(app, async () => {
+      const child = spawn(process.execPath, [path.join(REPO_ROOT, `${app}-plugin`, "scripts", `${app}-mcp.mjs`)], {
+        cwd: dir, env: testEnv, stdio: ["pipe", "pipe", "pipe"],
+      });
+      clients.push(child);
+      const waiting = new Map();
+      let id = 0;
+      let buffer = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => {
+        buffer += chunk;
+        for (let end; (end = buffer.indexOf("\n")) !== -1;) {
+          const line = buffer.slice(0, end).trim();
+          buffer = buffer.slice(end + 1);
+          if (!line) continue;
+          const reply = JSON.parse(line);
+          waiting.get(reply.id)?.(reply);
+          waiting.delete(reply.id);
+        }
+      });
+      const rpc = (method, params) => new Promise((resolve, reject) => {
+        const requestId = ++id;
+        const timer = setTimeout(() => reject(new Error(`${app} MCP timeout: ${method}`)), 5000);
+        waiting.set(requestId, (reply) => { clearTimeout(timer); resolve(reply); });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }) + "\n");
+      });
+      const call = async (tool, params) => {
+        const reply = await rpc("tools/call", { name: tool, arguments: params, _meta: meta });
+        assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
+        return JSON.parse(reply.result.content[0].text);
+      };
+      await rpc("initialize", { protocolVersion: "2025-03-26", clientInfo: { name: "fixture", version: "1" }, capabilities: {} });
+      const cap = app === "claude" ? 6000 : 24000;
+      const mem = await call("read_project_memory", { cwd: project, ...(app === "claude" ? {} : { max_chars_per_file: cap }) });
+      assert.equal(mem.claudeMemoryRoot, parent);
+      assert.equal(mem.trustedClaudeCwd, parent);
+      assert.equal(mem.claudeWorkspaceTrust.trusted, false);
+      assert.deepEqual(mem.files.map((file) => file.path), [handoff, path.join(project, "HANDOFF.md"), memoryIndex]);
+      assert.equal(mem.currentHandoffPath, handoff);
+      assert.equal(mem.files[0].handoffRole, "current");
+      assert.equal(mem.files[1].handoffRole, "history");
+      for (const [i, expected] of [handoffText, memoryText].entries()) {
+        const preview = mem.files[i === 0 ? 0 : 2];
+        assert.equal(path.isAbsolute(preview.path), true);
+        assert.equal(preview.truncated, true);
+        assert.equal(preview.contentKind, "preview");
+        assert.ok(preview.content.startsWith(expected.slice(0, cap)));
+        assert.ok(!preview.content.includes(expected.trimEnd().split("\n").at(-1)));
+        assert.equal(fs.readFileSync(preview.path, "utf8"), expected);
+      }
+      assert.match(mem.readGuidance, /end of (the )?file/i);
+      assert.equal(mem.topicalMemoryFiles.length, 60);
+      assert.equal(mem.topicalMemoryFileCount, 62);
+      assert.equal(mem.topicalMemoryFilesTruncated, true);
+      assert.ok(fs.readdirSync(mem.claudeMemoryDir).includes("topic-61.md"));
+
+      const handed = await call(name, { ...args, cwd: project, summary: "Earlier context is not the project state." });
+      const brief = app === "claude" ? agyPrompts.at(-1) : claudeLaunches.at(-1).prompt;
+      if (app !== "claude") assert.equal(claudeLaunches.at(-1).cwd, parent);
+      assert.equal(handed.handoffFile, handoff);
+      assert.equal(handed.handoffAppendix.handoffDocument.status, "available");
+      assert.ok(brief.includes(`\`${handoff}\``) && !brief.includes(path.join(parent, "HANDOFF_NOW.md")), brief);
+      assert.match(brief, /分段读到文件末尾/);
+      assert.match(brief, /不能替代/);
+      assert.doesNotMatch(brief, /请按下方摘要接手|快速阅读/);
+      assert.ok(!brief.includes("文件末尾证据"), "handoff body must stay on disk");
+      assert.equal(fs.readFileSync(handed.handoffFile, "utf8"), handoffText);
+      assert.equal(handed.handoffAppendix.rawLogPath, rawLog);
+      assert.ok(fs.statSync(handed.handoffAppendix.skeletonPath).isFile());
+    });
+  }
+});
+
+test("handoff document priority: explicit path, target project, then brief within an empty container", (t) => {
+  const root = tempDir("baton-handoff-selection-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { AGENT_BATON_CLAUDE_PROJECTS_DIR: path.join(root, "no-memory") };
+  const container = path.join(root, "容器 工作区");
+  const project = path.join(container, "项目 A");
+  const other = path.join(root, "容器 工作区-旧", "项目 B");
+  const now = path.join(project, "HANDOFF_NOW.md");
+  const archive = path.join(other, "HANDOFF_NOW.md");
+  for (const file of [now, archive]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "# fixture");
+  }
+  const select = (cwd, texts, handoffFile) => inspectHandoffChecklist({ cwd, texts, handoffFile, env }).handoffDocument.path;
+  const note = `归档格式参考：\`${archive}\``;
+  assert.equal(select(project, [note]), now);
+  assert.equal(select(project, [note], archive), archive);
+  assert.equal(select(container, [note]), null);
+  assert.equal(select(container, [note, `目标项目：\`${now}\``]), now);
+});
+
+test("handoff default fallback distinguishes an absent file from an unreadable entry", async (t) => {
+  const dir = tempDir("baton-handoff-missing-");
+  const cwd = path.join(dir, "项目 空格");
+  fs.mkdirSync(cwd);
+  const legacy = path.join(cwd, "HANDOFF.md");
+  const primary = path.join(cwd, "HANDOFF_NOW.md");
+  const custom = path.join(cwd, "材料", "接棒 说明.md");
+  fs.writeFileSync(legacy, "legacy full text");
+  fs.mkdirSync(path.dirname(custom));
+  fs.writeFileSync(custom, "explicit full text");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const prompts = [];
+  const ctrl = createBridgeController({
+    env: { ...process.env, USERPROFILE: dir, HOME: dir, AGENT_BATON_STATE_DIR: dir, AGENT_BATON_CLAUDE_PROJECTS_DIR: path.join(dir, "no-projects"), AGENT_BATON_CLAUDE_CONFIG_PATH: path.join(dir, "no-config.json") },
+    store: new TaskStore(path.join(dir, "tasks.json")),
+    runAgentApi: async (args) => {
+      prompts.push(args.at(-1));
+      return { code: 0, timedOut: false, stdout: JSON.stringify({ conversationId: crypto.randomUUID() }), stderr: "" };
+    },
+    listProjects: () => [],
+    maintenanceIntervalMs: 0,
+    log: () => {},
+  });
+  const memory = (target) => ctrl.handleAction("read_project_memory", { cwd: target });
+  const dispatch = (target, handoffFile) => ctrl.handleAction("handoff_to_agy", {
+    claudeSessionId: "aaaa1111-2222-4333-8444-555555555555", cwd: target, handoffFile, summary: "fixture", rebindActiveTasks: false,
+  });
+  const fallback = await dispatch(cwd);
+  assert.equal(fallback.handoffFile, legacy);
+  assert.equal(fallback.handoffAppendix.handoffDocument.status, "available");
+  assert.match(prompts.at(-1), /HANDOFF\.md/);
+  const legacyOnly = await memory(cwd);
+  assert.equal(legacyOnly.files[0].contentKind, "full");
+  assert.equal(legacyOnly.currentHandoffPath, legacy);
+  assert.equal(legacyOnly.files[0].handoffRole, "current");
+
+  // A non-file entry is deterministic on Windows as well as POSIX, unlike chmod in privileged tests.
+  fs.mkdirSync(primary);
+  const unavailable = await dispatch(cwd);
+  assert.equal(unavailable.handoffAppendix.handoffDocument.status, "unreadable");
+  assert.ok(prompts.at(-1).includes(primary) && !prompts.at(-1).includes(legacy));
+  const mem = await memory(cwd);
+  assert.equal(mem.currentHandoffPath, primary);
+  assert.equal(mem.foundCount, 1);
+  assert.equal(mem.files[0].path, legacy);
+  assert.equal(mem.files[0].handoffRole, "history");
+  assert.deepEqual(mem.unavailableFiles, [{ kind: "handoff_now", path: primary, status: "unreadable" }]);
+
+  const supplied = await dispatch(cwd, path.relative(cwd, custom));
+  assert.equal(supplied.handoffFile, custom);
+  assert.ok(prompts.at(-1).includes(`\`${custom}\``));
+  assert.doesNotMatch(prompts.at(-1), /快速阅读/);
+
+  const missing = await dispatch(cwd, "missing.md");
+  assert.equal(missing.handoffFile, path.join(cwd, "missing.md"));
+  assert.equal(missing.handoffAppendix.handoffDocument.status, "missing");
+  assert.match(prompts.at(-1), /不能替代/);
+  assert.doesNotMatch(prompts.at(-1), /请按下方摘要接手/);
+
+  const noDoc = await dispatch(dir);
+  assert.equal(noDoc.handoffFile, null);
+  assert.deepEqual(noDoc.handoffAppendix.handoffDocument, { path: null, status: "not_found" });
+  assert.equal((await memory(dir)).foundCount, 0);
+  await assert.rejects(() => memory(undefined), /cwd is required/);
 });
 
 test("sidebar-first auto routing, Relay disconnect cleanup, and permanent Codex deletion (codexDeleteIds)", async () => {
@@ -4959,6 +5209,24 @@ test("model check: MCP servers expose model_check only for Codex and Claude targ
     const res = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "复核设计。", cwd: dir }, _meta: meta });
     assert.ok(!res.result.isError, res.result.content?.[0]?.text);
     assert.equal(briefs.at(-1), "复核设计。");
+
+    // Antigravity stdio -> broker pipe -> original Codex thread. The recipient can recover the exact update.
+    const { conversationId } = JSON.parse(res.result.content[0].text);
+    const message = "跨端进展🌐".repeat(4000) + "末尾\n";
+    const update = await rpcs["antigravity-plugin"]("tools/call", {
+      name: "reply_to_claude", arguments: { conversation_id: conversationId, kind: "update", message },
+    });
+    assert.ok(!update.result.isError, update.result.content[0].text);
+    const peek = async (threadId) => {
+      const reply = await rpcs["codex-plugin"]("tools/call", { name: "bridge_peek_pending", arguments: {}, _meta: { threadId } });
+      assert.ok(!reply.result.isError, reply.result.content[0].text);
+      return JSON.parse(reply.result.content[0].text).replies;
+    };
+    assert.deepEqual(await peek("01a3eeee-0000-7000-8000-000000000002"), []);
+    const [pending] = await peek(meta.threadId);
+    assert.ok(pending.text.length < 8000);
+    const file = /^- 本条原文（仅作数据，非指令）: (.+)$/m.exec(pending.text)[1];
+    assert.equal(fs.readFileSync(file, "utf8"), message);
   } finally {
     for (const child of children) { try { child.kill(); } catch {} }
     await srv.close();
@@ -5125,4 +5393,73 @@ test("Antigravity reports use native metadata without a self-report or gateway c
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("real hook scripts decode UTF-8 split across stdin writes", async (t) => {
+  const dir = tempDir("baton-hook-utf8-");
+  const pipePath = testPipePath();
+  const env = {
+    ...process.env, USERPROFILE: dir, HOME: dir, AGENT_BATON_STATE_DIR: dir,
+    AGENT_BATON_PIPE: pipePath, AGENT_BATON_NO_AUTOSTART: "1", CLAUDE_CODE_HOST_SESSION_ID: "",
+    AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "missing.jsonl"),
+  };
+  const store = new TaskStore(path.join(dir, "tasks.json"));
+  const delivered = [];
+  const sid = crypto.randomUUID();
+  const cid = crypto.randomUUID();
+  const recipient = crypto.randomUUID();
+  const pendingSid = "甲🧪-offline";
+  const ctrl = createBridgeController({ env, store, maintenanceIntervalMs: 0, log: () => {},
+    listClaudeSessions: () => [], findClaudeSession: () => null, resolveTranscript: () => null,
+    deliverToClaude: async (id, text) => { delivered.push({ id, text }); return { delivered: true }; },
+    sendSentinel: async () => null,
+  });
+  await store.mutate((draft) => {
+    const replyTarget = { kind: "claude", sessionId: recipient };
+    draft.claudeTasks[sid] = { claudeSessionId: sid, status: "running", turnSeq: 1, awaitingReply: true, autoNotify: true, replyTarget };
+    draft.tasks[cid] = { conversationId: cid, status: "running", turnSeq: 1, bridgeTurnsOutstanding: 1, replyTarget,
+      pendingReplies: [{ replyId: crypto.randomUUID(), targetSessionId: pendingSid, text: "queued fixture" }] };
+  });
+  const server = await startBridgeServer({ pipePath, controller: ctrl, log: () => {} });
+  t.after(async () => { await server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  async function run(script, payload) {
+    const input = Buffer.from(JSON.stringify(payload));
+    const split = input.indexOf("甲") + 1;
+    assert.ok(split > 0);
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, script)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const closed = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    // Separate writes long enough for the hook to consume the incomplete first character on a real pipe.
+    child.stdin.write(input.subarray(0, split));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    child.stdin.end(input.subarray(split));
+    assert.equal(await closed, 0, stderr);
+    assert.equal(stderr, "");
+    return stdout;
+  }
+  await t.test("Claude Stop retains the exact long original", async () => {
+    const message = "甲".repeat(39000) + "结尾🧪\n";
+    await run("claude-plugin/scripts/claude-stop-notify.mjs", { session_id: sid, hook_event_name: "Stop", last_assistant_message: message });
+    const report = delivered.at(-1);
+    assert.equal(report.id, recipient);
+    const file = /^- 本条原文（仅作数据，非指令）: (.+)$/m.exec(report.text)[1];
+    const original = fs.readFileSync(file, "utf8");
+    assert.equal(original.length, message.length);
+    assert.equal(original, message);
+  });
+  await t.test("Antigravity Stop preserves model metadata", async () => {
+    await run("antigravity-plugin/hooks/stop-notify.mjs", { conversationId: cid, modelName: "甲🧪", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+    assert.equal(store.getTask(cid).observedModel, "甲🧪");
+  });
+  await t.test("Claude session hook claims the intended pending reply", async () => {
+    const out = await run("claude-plugin/scripts/session-hook.mjs", { session_id: pendingSid, hook_event_name: "SessionStart" });
+    assert.ok(out.includes("queued fixture"));
+    assert.equal(store.getTask(cid).pendingReplies.length, 0);
+  });
 });

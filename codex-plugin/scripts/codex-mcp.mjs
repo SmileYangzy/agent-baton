@@ -2,6 +2,8 @@
 import {
   BRIDGE_VERSION,
   DEFAULT_MODEL,
+  HANDOFF_FILE_INPUT_DESCRIPTION,
+  PROJECT_MEMORY_TOOL_DESCRIPTION,
   callBridge,
 } from "../shared/protocol.mjs";
 import { startMcpStdioServer } from "../shared/mcp-stdio.mjs";
@@ -54,7 +56,7 @@ const toolDefs = [
         project: { type: "string", description: "Optional Antigravity project name or project UUID." },
         model: { type: "string", description: `Model alias in Antigravity (default: ${DEFAULT_MODEL}).` },
         attachments: { type: "array", items: { type: "string" }, description: "Optional local absolute paths to images/PDFs/files." },
-        handoff: { type: "boolean", description: "Mark as a main-controller handoff: the bridge appends this Codex thread's raw log path, an exported full-conversation skeleton and the handoff checklist. Auto-detected from 主控/交棒/handoff wording; pass false to suppress." },
+        handoff: { type: "boolean", description: "Mark as a main-controller handoff: the bridge appends full-read guidance for the current project document, this Codex thread's raw log path, an exported full-conversation skeleton and the handoff checklist. Auto-detected from 主控/交棒/handoff wording; pass false to suppress." },
         codex_thread_id: { type: "string", description: "Optional override for originating Codex thread ID (auto-detected from _meta.threadId)." },
       },
       required: ["prompt"],
@@ -265,7 +267,7 @@ const toolDefs = [
         relay_session_id: { type: "string" },
         exclude_relay_session_ids: { type: "array", items: { type: "string" } },
         auto_notify: { type: "boolean" },
-        handoff: { type: "boolean", description: "Mark the new Claude session as the next main controller: the bridge appends this Codex thread's raw log path, an exported full-conversation skeleton and the handoff checklist. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress." },
+        handoff: { type: "boolean", description: "Mark the new Claude session as the next main controller: the bridge appends full-read guidance for the current project document, this Codex thread's raw log path, an exported full-conversation skeleton and the handoff checklist. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress." },
         allow_trusted_ancestor_cwd: { type: "boolean" },
         attachments: { type: "array", items: { type: "string" } },
         model_check: MODEL_CHECK_PARAM,
@@ -298,13 +300,13 @@ const toolDefs = [
   },
   {
     name: "handoff_to_claude",
-    description: "Hand off a task or main control from Codex to a fresh Claude session with auto_notify=false (so Claude talks directly with the user without waking this Codex thread). The brief automatically carries this thread's raw log path, an exported full-conversation skeleton and the two-item handoff checklist.",
+    description: "Hand off a task or main control from Codex to a fresh Claude session (auto_notify=false). The brief tells Claude to read the current handoff document in full by absolute path. The raw log, an exported conversation skeleton, and the handoff checklist provide context; they do not replace the document.",
     inputSchema: {
       type: "object",
       properties: {
-        cwd: { type: "string" },
+        cwd: { type: "string", description: "Absolute target project directory, even if Claude will launch in a trusted ancestor." },
         title: { type: "string" },
-        handoff_file: { type: "string" },
+        handoff_file: { type: "string", description: HANDOFF_FILE_INPUT_DESCRIPTION },
         summary: { type: "string" },
         model: { type: "string" },
         effort: { type: "string" },
@@ -482,7 +484,7 @@ const toolDefs = [
   },
   {
     name: "read_project_memory",
-    description: "Read shared cross-desktop project memory for a workspace (HANDOFF_NOW.md, HANDOFF.md, and mapped Claude MEMORY.md + topical doc index).",
+    description: PROJECT_MEMORY_TOOL_DESCRIPTION,
     inputSchema: {
       type: "object",
       properties: {

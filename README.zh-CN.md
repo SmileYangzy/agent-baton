@@ -226,7 +226,7 @@ Claude Desktop 会让空闲的标签页休眠。发给休眠标签页的回报�
 
 ### 主控交接
 
-`agy_handoff`（Claude → Antigravity）和 `handoff_to_claude`（Antigravity 或 Codex → Claude）会新开一个主控对话，新主控直接与用户对话，不再向发起方回报。任务书里附带 `HANDOFF_NOW.md`、最近几轮对话、上一任的原始日志、整段对话的骨架和一份两项的交接清单；进行中的任务会转给新主控。
+`agy_handoff`（Claude → Antigravity）和 `handoff_to_claude`（Antigravity 或 Codex → Claude）会新开一个主控对话，新主控直接与用户对话，不再向发起方回报。任务书给出当前交接文档的绝对路径。接手时用本地工具完整读取，必要时分段读到文件末尾。最近轮次预览、原始日志、对话骨架和交接清单只作补充。[共享项目记忆](docs/tools.md#project-memory-and-handoffs)也只返回有长度上限的预览。
 
 ## 开出侧边栏对话
 
@@ -255,7 +255,7 @@ Claude Desktop 和 Codex Desktop 都不允许外部程序直接开出侧边栏�
 | `AGENT_BATON_MODEL_CHECK=0` | 关闭[模型核对](#模型核对)：任务书不再请对方报模型，回报里也没有核对行（单次传的 `model_check` 优先） |
 | `AGENT_BATON_LARK_CLI` | 飞书通知使用的 `lark-cli` 路径 |
 | `AGENT_BATON_NO_AUTOSTART=1` | 禁止插件自动拉起 Broker |
-| `AGENT_BATON_COUNCIL_CODEX_MODEL`、`AGENT_BATON_COUNCIL_CLAUDE_MODEL`、`AGENT_BATON_DEFAULT_CODEX_MODEL` | 默认评审团使用的模型（默认分别为 `gpt-6.2-astra`、`claude-opus-5-5`、`gpt-6.2-sol`）；模型网关要求使用自己的路由名时设置 |
+| `AGENT_BATON_COUNCIL_CODEX_MODEL`、`AGENT_BATON_COUNCIL_CLAUDE_MODEL`、`AGENT_BATON_DEFAULT_CODEX_MODEL` | 默认评审团使用的模型（默认分别为 `gpt-6.3-astra`、`claude-opus-5-5`、`gpt-6.2-sol`）；模型网关要求使用自己的路由名时设置 |
 
 全部环境变量、通知设置和状态目录中的文件说明见 [docs/configuration.md](docs/configuration.md)。
 

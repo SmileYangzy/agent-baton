@@ -1,4 +1,4 @@
-import { BRIDGE_VERSION, callBridge } from "../shared/protocol.mjs";
+import { BRIDGE_VERSION, HANDOFF_FILE_INPUT_DESCRIPTION, PROJECT_MEMORY_TOOL_DESCRIPTION, callBridge } from "../shared/protocol.mjs";
 import { startMcpStdioServer } from "../shared/mcp-stdio.mjs";
 
 const MODEL_CHECK_PARAM = {
@@ -152,7 +152,7 @@ startMcpStdioServer({
           },
           handoff: {
             type: "boolean",
-            description: "Mark this new Claude session as the next main controller: the bridge appends this Antigravity conversation's raw log path, an exported full-conversation skeleton (every user input verbatim + your replies' prose) and the two-item handoff checklist to the brief. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress.",
+            description: "Mark this new Claude session as the next main controller: the bridge appends full-read guidance for the current project document, this Antigravity conversation's raw log path, an exported full-conversation skeleton (every user input verbatim + your replies' prose) and the two-item handoff checklist to the brief. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress.",
           },
           allow_trusted_ancestor_cwd: {
             type: "boolean",
@@ -170,7 +170,7 @@ startMcpStdioServer({
     },
     {
       name: "handoff_to_claude",
-      description: "One-click main-controller handoff from Antigravity back to a fresh Claude Opus/Code session (sets auto_notify=false so the new Claude session talks directly with the user without waking this Antigravity conversation, attaches HANDOFF_NOW.md + recent turns + this conversation's raw log path + an exported full-conversation skeleton + the two-item handoff checklist, and rebinds active in-flight tasks).",
+      description: "Hand main control from Antigravity to a fresh Claude session (auto_notify=false) and transfer in-flight tasks. The brief tells Claude to read the current handoff document in full by absolute path. Recent-turn previews, the raw log, an exported conversation skeleton, and the handoff checklist provide context; they do not replace the document.",
       inputSchema: {
         type: "object",
         properties: {
@@ -180,7 +180,7 @@ startMcpStdioServer({
           },
           cwd: {
             type: "string",
-            description: "Absolute working directory for the new Claude main-controller session (for projects whose Claude MEMORY.md lives in a parent workspace like E:\\\\Research, prefer that trusted root or pass allow_trusted_ancestor_cwd=true).",
+            description: "Absolute target project directory. To let background Claude launch in a trusted ancestor without changing the handoff document's project, set allow_trusted_ancestor_cwd=true.",
           },
           title: {
             type: "string",
@@ -188,7 +188,7 @@ startMcpStdioServer({
           },
           handoff_file: {
             type: "string",
-            description: "Absolute path to HANDOFF_NOW.md or HANDOFF.md.",
+            description: HANDOFF_FILE_INPUT_DESCRIPTION,
           },
           summary: {
             type: "string",
@@ -480,12 +480,12 @@ startMcpStdioServer({
     },
     {
       name: "read_project_memory",
-      description: "Read shared cross-desktop project memory for a workspace (HANDOFF_NOW.md, HANDOFF.md, and mapped Claude MEMORY.md + topical doc index) — gives Antigravity instant access to Claude's persistent project memory!",
+      description: PROJECT_MEMORY_TOOL_DESCRIPTION,
       inputSchema: {
         type: "object",
         properties: {
           cwd: { type: "string", description: "Absolute project directory path." },
-          max_chars_per_file: { type: "integer" },
+          max_chars_per_file: { type: "integer", minimum: 500, maximum: 24000 },
         },
         required: ["cwd"],
       },

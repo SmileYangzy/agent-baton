@@ -1,6 +1,8 @@
 import {
   BRIDGE_VERSION,
   DEFAULT_MODEL,
+  HANDOFF_FILE_INPUT_DESCRIPTION,
+  PROJECT_MEMORY_TOOL_DESCRIPTION,
   callBridge,
 } from "../shared/protocol.mjs";
 import {
@@ -129,7 +131,7 @@ if (isDirectRun) {
             },
             handoff: {
               type: "boolean",
-              description: "Mark this dispatch as a main-controller handoff: the bridge appends this Claude session's raw log path, an exported full-conversation skeleton and the handoff checklist to the brief. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress. Prefer agy_handoff for full handoffs.",
+              description: "Mark this dispatch as a main-controller handoff: the bridge appends full-read guidance for the current project document, this Claude session's raw log path, an exported full-conversation skeleton and the handoff checklist to the brief. Auto-detected when auto_notify is false or the title/brief says 主控/交棒/handoff; pass false to suppress. Prefer agy_handoff for full handoffs.",
             },
             attachments: {
               type: "array",
@@ -387,7 +389,7 @@ if (isDirectRun) {
       },
       {
         name: "agy_handoff",
-        description: "One-click main-controller handoff from this Claude session to a new Antigravity Neon conversation (with auto_notify: false). Packages HANDOFF.md, recent clean turns, this session's raw log path, an exported full-conversation skeleton (every user message verbatim + controller prose) and a two-item handoff checklist (lessons written to the shared memory dir; submission hard limits and user decisions in HANDOFF_NOW.md's fixed sections), and automatically re-homes all in-flight tasks and queued replies so completing workers report directly to the new Antigravity main controller.",
+        description: "Hand main control to a new Antigravity conversation (auto_notify=false) and transfer in-flight tasks. The brief tells the receiver to read the current handoff document in full by absolute path. Recent-turn previews, the raw log, an exported conversation skeleton, and the handoff checklist provide context; they do not replace the document.",
         inputSchema: {
           type: "object",
           properties: {
@@ -397,7 +399,7 @@ if (isDirectRun) {
             },
             handoff_file: {
               type: "string",
-              description: "Optional absolute path to HANDOFF.md.",
+              description: HANDOFF_FILE_INPUT_DESCRIPTION,
             },
             cwd: {
               type: "string",
@@ -652,12 +654,12 @@ if (isDirectRun) {
       },
       {
         name: "read_project_memory",
-        description: "Read shared cross-desktop project memory for a workspace (HANDOFF_NOW.md, HANDOFF.md, and mapped Claude MEMORY.md + topical doc index).",
+        description: PROJECT_MEMORY_TOOL_DESCRIPTION,
         inputSchema: {
           type: "object",
           properties: {
             cwd: { type: "string", description: "Absolute project directory path." },
-            max_chars_per_file: { type: "integer" },
+            max_chars_per_file: { type: "integer", minimum: 500, maximum: 24000 },
           },
           required: ["cwd"],
         },
