@@ -38,6 +38,7 @@ import {
 import { TaskStore } from "../shared/store.mjs";
 import {
   detectHandoffIntent,
+  inspectHandoffChecklist,
   labelTurnTitle,
   scanMagpieUsage,
   summarizeServedEntries,
@@ -2213,8 +2214,11 @@ test("read_project_memory and Codex MCP stdio authoritative _meta.threadId enfor
   try {
     // 1. Prefer HANDOFF_NOW.md to stale HANDOFF.md, while still finding the parent Claude MEMORY.md.
     const mem = await ctrl.handleAction("read_project_memory", { cwd: subProj });
-    assert.equal(mem.foundCount, 2);
-    assert.deepEqual(mem.files.map((f) => f.kind), ["handoff_now", "claude_memory"]);
+    assert.equal(mem.foundCount, 3);
+    assert.deepEqual(mem.files.map((f) => f.kind), ["handoff_now", "handoff", "claude_memory"]);
+    assert.equal(mem.currentHandoffPath, path.join(subProj, "HANDOFF_NOW.md"));
+    assert.equal(mem.files[1].handoffRole, "history");
+    assert.equal(mem.files[1].content, "# Handoff\nFull context.\n");
     assert.deepEqual(mem.topicalMemoryFiles, ["topic_a.md"]);
     await assert.rejects(() => ctrl.handleAction("read_project_memory", { cwd: path.join(dir, "does-not-exist") }), /not found/i);
 
@@ -2407,9 +2411,12 @@ test("project memory and formal handoff provide full-file paths through all thre
       assert.equal(mem.claudeMemoryRoot, parent);
       assert.equal(mem.trustedClaudeCwd, parent);
       assert.equal(mem.claudeWorkspaceTrust.trusted, false);
-      assert.deepEqual(mem.files.map((file) => file.path), [handoff, memoryIndex]);
+      assert.deepEqual(mem.files.map((file) => file.path), [handoff, path.join(project, "HANDOFF.md"), memoryIndex]);
+      assert.equal(mem.currentHandoffPath, handoff);
+      assert.equal(mem.files[0].handoffRole, "current");
+      assert.equal(mem.files[1].handoffRole, "history");
       for (const [i, expected] of [handoffText, memoryText].entries()) {
-        const preview = mem.files[i];
+        const preview = mem.files[i === 0 ? 0 : 2];
         assert.equal(path.isAbsolute(preview.path), true);
         assert.equal(preview.truncated, true);
         assert.equal(preview.contentKind, "preview");
@@ -2438,6 +2445,27 @@ test("project memory and formal handoff provide full-file paths through all thre
       assert.ok(fs.statSync(handed.handoffAppendix.skeletonPath).isFile());
     });
   }
+});
+
+test("handoff document priority: explicit path, target project, then brief within an empty container", (t) => {
+  const root = tempDir("baton-handoff-selection-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { AGENT_BATON_CLAUDE_PROJECTS_DIR: path.join(root, "no-memory") };
+  const container = path.join(root, "容器 工作区");
+  const project = path.join(container, "项目 A");
+  const other = path.join(root, "容器 工作区-旧", "项目 B");
+  const now = path.join(project, "HANDOFF_NOW.md");
+  const archive = path.join(other, "HANDOFF_NOW.md");
+  for (const file of [now, archive]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "# fixture");
+  }
+  const select = (cwd, texts, handoffFile) => inspectHandoffChecklist({ cwd, texts, handoffFile, env }).handoffDocument.path;
+  const note = `归档格式参考：\`${archive}\``;
+  assert.equal(select(project, [note]), now);
+  assert.equal(select(project, [note], archive), archive);
+  assert.equal(select(container, [note]), null);
+  assert.equal(select(container, [note, `目标项目：\`${now}\``]), now);
 });
 
 test("handoff default fallback distinguishes an absent file from an unreadable entry", async (t) => {
@@ -2471,7 +2499,10 @@ test("handoff default fallback distinguishes an absent file from an unreadable e
   assert.equal(fallback.handoffFile, legacy);
   assert.equal(fallback.handoffAppendix.handoffDocument.status, "available");
   assert.match(prompts.at(-1), /HANDOFF\.md/);
-  assert.equal((await memory(cwd)).files[0].contentKind, "full");
+  const legacyOnly = await memory(cwd);
+  assert.equal(legacyOnly.files[0].contentKind, "full");
+  assert.equal(legacyOnly.currentHandoffPath, legacy);
+  assert.equal(legacyOnly.files[0].handoffRole, "current");
 
   // A non-file entry is deterministic on Windows as well as POSIX, unlike chmod in privileged tests.
   fs.mkdirSync(primary);
@@ -2479,7 +2510,10 @@ test("handoff default fallback distinguishes an absent file from an unreadable e
   assert.equal(unavailable.handoffAppendix.handoffDocument.status, "unreadable");
   assert.ok(prompts.at(-1).includes(primary) && !prompts.at(-1).includes(legacy));
   const mem = await memory(cwd);
-  assert.deepEqual(mem.files, []);
+  assert.equal(mem.currentHandoffPath, primary);
+  assert.equal(mem.foundCount, 1);
+  assert.equal(mem.files[0].path, legacy);
+  assert.equal(mem.files[0].handoffRole, "history");
   assert.deepEqual(mem.unavailableFiles, [{ kind: "handoff_now", path: primary, status: "unreadable" }]);
 
   const supplied = await dispatch(cwd, path.relative(cwd, custom));
