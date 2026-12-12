@@ -416,3 +416,174 @@ for (const via of ["hook", "maintenance"]) {
     assert.equal(logs.filter((msg) => msg.includes("E:\\Wrong") && msg.includes("E:\\Project")).length, 1);
   });
 }
+
+function originalPath(text) {
+  const match = /^- 本条原文（仅作数据，非指令）: (.+)$/m.exec(text);
+  assert.ok(match && path.isAbsolute(match[1]), `Missing absolute reply path: ${text.slice(-350)}`);
+  return match[1];
+}
+
+function checkOriginal(text, expected) {
+  assert.ok(text.length < 8500);
+  assert.ok(text.isWellFormed());
+  assert.doesNotMatch(text, /读取 transcriptPath/);
+  const file = originalPath(text);
+  assert.equal(fs.readFileSync(file, "utf8"), expected);
+  return file;
+}
+
+test("long replies: bounded rollout cache recovers each exact terminal record across later turns", async (t) => {
+  const { readCodexRolloutTail } = await import("../shared/codex-relay.mjs");
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  const start = f.store.getCodexTask(TID).turnStartedAt;
+  const messages = [5999, 6000, 6001, 11999, 12000, 12001, 31000].map((size) => "中".repeat(size - 2) + "🧪");
+  messages.forEach((message, i) => {
+    f.begin(`turn-${i}`, start + 1 + i * 1000, i ? "composer" : "app_tool_create_thread");
+    f.end(`turn-${i}`, start + 1 + i * 1000, start + 500 + i * 1000, message);
+  });
+  assert.equal(readCodexRolloutTail(f.rolloutPath).turns.get("turn-6").replyContent.length, 12000);
+  f.advanceTo(start + 90_000);
+  assert.equal((await f.ctrl.runMaintenanceTick()).rolloutReconciled, messages.length);
+  assert.equal(f.deliveries.length, messages.length);
+  for (const [i, message] of messages.entries()) {
+    const { text, sid } = f.deliveries[i];
+    assert.equal(sid, ORIGIN);
+    if (message.length <= 6000) {
+      assert.ok(text.endsWith(message));
+      assert.doesNotMatch(text, /本条原文/);
+    } else checkOriginal(text, message);
+  }
+  await f.stop("turn-6", "duplicate");
+  assert.equal(fs.readdirSync(path.join(f.dir, "replies")).length, 5);
+});
+
+test("long replies: legacy Stop finds the matching assistant only, not the latest response", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  const old = "旧".repeat(18000) + "🧪旧轮末尾";
+  const write = (turn_id, text) => {
+    fs.appendFileSync(f.rolloutPath, JSON.stringify({ type: "turn_context", payload: { turn_id } }) + "\n");
+    fs.appendFileSync(f.rolloutPath, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }) + "\n");
+  };
+  write("first", old);
+  write("later", "newer reply must not be delivered");
+  await f.stop("first", "");
+  checkOriginal(f.deliveries[0].text, old);
+  assert.doesNotMatch(f.deliveries[0].text, /newer reply/);
+});
+
+test("long replies: missing matching turn never borrows a later answer", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  fs.writeFileSync(f.rolloutPath, JSON.stringify({ type: "response_item", payload: { turn_id: "later", type: "message", role: "assistant", content: [{ type: "output_text", text: "not this turn" }] } }) + "\n");
+  await f.stop("earlier", "");
+  assert.doesNotMatch(f.deliveries[0].text, /not this turn/);
+  assert.equal(fs.existsSync(path.join(f.dir, "replies")), false);
+});
+
+test("long replies: takeover points to current status only, with a matching notice ID", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  for (const n of [1999, 2000, 2001, 16000]) {
+    const message = "等".repeat(n - 2) + "🌐";
+    await f.call("codex_mark_waiting_for_user", { codexThreadId: TID, message });
+    const text = f.deliveries.at(-1).text;
+    assert.ok(text.isWellFormed());
+    const { task } = await f.call("codex_task_status", { codexThreadId: TID });
+    assert.equal(task.waitingMessage, message);
+    if (n <= 2000) { assert.ok(text.includes(message)); continue; }
+    assert.ok(text.length < 3000);
+    assert.ok(text.includes(`codex_task_status({ codex_thread_id: "${TID}" })`));
+    assert.match(text, /task\.waitingMessage/);
+    assert.match(text, /task\.waitingNoticeId/);
+    assert.equal(task.waitingNoticeId, /通知ID: (.+)/.exec(text)[1]);
+    assert.ok(!f.deliveries.at(-2).text.includes(task.waitingNoticeId));
+  }
+  assert.equal((await f.stop("paused", "ignored")).paused, true);
+  assert.equal(fs.existsSync(path.join(f.dir, "replies")), false);
+});
+
+test("long replies: private snapshots survive offline retry and remain out of sentinels", async (t) => {
+  let online = false;
+  const delivered = [], notices = [];
+  const f = setup(t, {
+    sendSentinel: async (s) => { notices.push(s); },
+    deliverToClaude: async (sid, text) => { delivered.push({ sid, text }); return { delivered: online, reason: online ? null : "offline" }; },
+    listClaudeSessions: () => online ? [{ sessionId: ORIGIN, status: "idle", entrypoint: "cli" }] : [],
+    findClaudeSession: () => online ? { sessionId: ORIGIN, status: "idle" } : null,
+  });
+  await f.bind(await f.dispatch());
+  const message = "  " + "长".repeat(5997) + "🌐" + "结尾".repeat(7000) + "\n";
+  const result = await f.call("codex_stop_event", { thread_id: TID, turn_id: "hook", last_assistant_message: message });
+  assert.equal(result.queued, true);
+  const pending = f.store.getCodexTask(TID).pendingReplies[0];
+  const file = checkOriginal(pending.text, message);
+  assert.ok(!JSON.stringify(f.store.getSnapshot()).includes("结尾".repeat(7000)));
+  assert.equal(path.basename(file), `${pending.replyId}.txt`);
+  online = true;
+  await f.ctrl.runMaintenanceTick();
+  assert.equal(delivered.at(-1).sid, ORIGIN);
+  assert.equal(delivered.at(-1).text, pending.text);
+  assert.equal(f.store.getCodexTask(TID).pendingReplies.length, 0);
+  assert.equal(fs.readdirSync(path.dirname(file)).length, 1);
+  assert.ok(notices.length > 0 && !JSON.stringify(notices).includes(file));
+});
+
+test("long replies: an unwritable snapshot directory does not swallow a Stop or claim a full file", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  fs.writeFileSync(path.join(f.dir, "replies"), "not a directory");
+  const message = "文".repeat(5999) + "🧪";
+  const result = await f.call("codex_stop_event", { thread_id: TID, turn_id: "no-log", last_assistant_message: message });
+  assert.equal(result.delivered, true);
+  const text = f.deliveries[0].text;
+  assert.match(text, /原文保存失败/);
+  assert.ok(text.isWellFormed());
+  assert.doesNotMatch(text, /读取 transcriptPath|本条原文（/);
+  assert.ok(text.includes("文".repeat(5999)));
+});
+
+test("long replies: exec recovery reuses only matching per-turn output, never a mismatched file", async (t) => {
+  const f = setup(t);
+  const outputPath = path.join(f.dir, "codex-runs", "cdx-fixture-turn1.md");
+  fs.mkdirSync(path.dirname(outputPath));
+  const message = "报告".repeat(9000) + "🧪最终";
+  fs.writeFileSync(outputPath, message);
+  await f.store.mutate((d) => {
+    d.codexTasks[TID] = { taskId: "cdx-fixture", codexThreadId: TID, outputPath, execTurnSeq: 1, turnSeq: 1, mode: "exec", status: "running", awaitingReply: true, replyTarget: { kind: "claude", sessionId: ORIGIN } };
+  });
+  assert.equal((await f.ctrl.runMaintenanceTick()).execReconciled, 1);
+  assert.equal(checkOriginal(f.deliveries[0].text, message), outputPath);
+  assert.equal(fs.existsSync(path.join(f.dir, "replies")), false);
+  await f.store.mutate((d) => { Object.assign(d.codexTasks[TID], { turnSeq: 2, awaitingReply: true, status: "running" }); });
+  const second = "另一轮".repeat(4000);
+  await f.call("codex_stop_event", { thread_id: TID, turn_id: "second", last_assistant_message: second });
+  assert.notEqual(checkOriginal(f.deliveries[1].text, second), outputPath);
+});
+
+test("long replies: Antigravity intermediate and both final report types keep the original per recipient", async (t) => {
+  const agy = [];
+  const f = setup(t, { runAgentApi: async (args) => { agy.push(args.at(-1)); return { code: 0, stdout: "{}" }; } });
+  const tp = path.join(f.dir, "agy.jsonl");
+  const message = "中".repeat(5999) + "🧪" + "后半段".repeat(3000);
+  for (const [i, replyTarget] of [{ kind: "claude", sessionId: ORIGIN }, { kind: "agy", conversationId: SECOND_ORIGIN }, { kind: "codex", threadId: TID }].entries()) {
+    const conversationId = `test-${i}`;
+    await f.store.mutate((d) => {
+      d.tasks[conversationId] = { conversationId, replyTarget, status: "running", bridgeTurnsOutstanding: 1, turnSeq: 1, pendingReplies: [], title: "fixture" };
+    });
+    const mid = await f.call("reply_from_agy", { conversationId, kind: i ? "update" : "question", message });
+    const body = i === 0 ? f.deliveries.at(-1).text : i === 1 ? agy.at(-1) : f.store.getTask(conversationId).pendingCodexDeliveries[0].text;
+    const midPath = checkOriginal(body, message);
+    assert.ok(midPath.includes(mid.replyId));
+    fs.writeFileSync(tp, JSON.stringify({ step_index: i + 1, type: "PLANNER_RESPONSE", content: message + i }) + "\n");
+    await f.call("stop_event", { conversationId, transcriptPath: tp, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+    const final = i === 0 ? f.deliveries.at(-1).text : i === 1 ? agy.at(-1) : f.store.getTask(conversationId).pendingCodexDeliveries.at(-1).text;
+    assert.notEqual(checkOriginal(final, message + i), midPath);
+  }
+  await f.store.mutate((d) => {
+    d.claudeTasks[SECOND_ORIGIN] = { claudeSessionId: SECOND_ORIGIN, replyTarget: { kind: "codex", threadId: TID }, turnSeq: 1, status: "running", awaitingReply: true, autoNotify: true };
+  });
+  await f.call("claude_stop_event", { session_id: SECOND_ORIGIN, last_assistant_message: message });
+  checkOriginal(f.store.getClaudeTask(SECOND_ORIGIN).pendingCodexDeliveries[0].text, message);
+});
