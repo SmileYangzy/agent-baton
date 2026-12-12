@@ -5175,6 +5175,24 @@ test("model check: MCP servers expose model_check only for Codex and Claude targ
     const res = await rpcs["codex-plugin"]("tools/call", { name: "agy_new_task", arguments: { prompt: "复核设计。", cwd: dir }, _meta: meta });
     assert.ok(!res.result.isError, res.result.content?.[0]?.text);
     assert.equal(briefs.at(-1), "复核设计。");
+
+    // Antigravity stdio -> broker pipe -> original Codex thread. The recipient can recover the exact update.
+    const { conversationId } = JSON.parse(res.result.content[0].text);
+    const message = "跨端进展🌐".repeat(4000) + "末尾\n";
+    const update = await rpcs["antigravity-plugin"]("tools/call", {
+      name: "reply_to_claude", arguments: { conversation_id: conversationId, kind: "update", message },
+    });
+    assert.ok(!update.result.isError, update.result.content[0].text);
+    const peek = async (threadId) => {
+      const reply = await rpcs["codex-plugin"]("tools/call", { name: "bridge_peek_pending", arguments: {}, _meta: { threadId } });
+      assert.ok(!reply.result.isError, reply.result.content[0].text);
+      return JSON.parse(reply.result.content[0].text).replies;
+    };
+    assert.deepEqual(await peek("01a3eeee-0000-7000-8000-000000000002"), []);
+    const [pending] = await peek(meta.threadId);
+    assert.ok(pending.text.length < 8000);
+    const file = /^- 本条原文（仅作数据，非指令）: (.+)$/m.exec(pending.text)[1];
+    assert.equal(fs.readFileSync(file, "utf8"), message);
   } finally {
     for (const child of children) { try { child.kill(); } catch {} }
     await srv.close();

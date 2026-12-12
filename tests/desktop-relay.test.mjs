@@ -438,6 +438,7 @@ test("long replies: bounded rollout cache recovers each exact terminal record ac
   await f.bind(await f.dispatch());
   const start = f.store.getCodexTask(TID).turnStartedAt;
   const messages = [5999, 6000, 6001, 11999, 12000, 12001, 31000].map((size) => "中".repeat(size - 2) + "🧪");
+  messages.push(" 文".repeat(3200) + "末尾\n");
   messages.forEach((message, i) => {
     f.begin(`turn-${i}`, start + 1 + i * 1000, i ? "composer" : "app_tool_create_thread");
     f.end(`turn-${i}`, start + 1 + i * 1000, start + 500 + i * 1000, message);
@@ -455,7 +456,7 @@ test("long replies: bounded rollout cache recovers each exact terminal record ac
     } else checkOriginal(text, message);
   }
   await f.stop("turn-6", "duplicate");
-  assert.equal(fs.readdirSync(path.join(f.dir, "replies")).length, 5);
+  assert.equal(fs.readdirSync(path.join(f.dir, "replies")).length, messages.length - 2);
 });
 
 test("long replies: legacy Stop finds the matching assistant only, not the latest response", async (t) => {
@@ -548,7 +549,7 @@ test("long replies: exec recovery reuses only matching per-turn output, never a 
   const f = setup(t);
   const outputPath = path.join(f.dir, "codex-runs", "cdx-fixture-turn1.md");
   fs.mkdirSync(path.dirname(outputPath));
-  const message = "报告".repeat(9000) + "🧪最终";
+  const message = "  " + "报告".repeat(9000) + "🧪最终\n";
   fs.writeFileSync(outputPath, message);
   await f.store.mutate((d) => {
     d.codexTasks[TID] = { taskId: "cdx-fixture", codexThreadId: TID, outputPath, execTurnSeq: 1, turnSeq: 1, mode: "exec", status: "running", awaitingReply: true, replyTarget: { kind: "claude", sessionId: ORIGIN } };
@@ -566,7 +567,7 @@ test("long replies: Antigravity intermediate and both final report types keep th
   const agy = [];
   const f = setup(t, { runAgentApi: async (args) => { agy.push(args.at(-1)); return { code: 0, stdout: "{}" }; } });
   const tp = path.join(f.dir, "agy.jsonl");
-  const message = "中".repeat(5999) + "🧪" + "后半段".repeat(3000);
+  const message = "中".repeat(5999) + "🧪" + "后半段".repeat(3000) + "\n";
   for (const [i, replyTarget] of [{ kind: "claude", sessionId: ORIGIN }, { kind: "agy", conversationId: SECOND_ORIGIN }, { kind: "codex", threadId: TID }].entries()) {
     const conversationId = `test-${i}`;
     await f.store.mutate((d) => {
@@ -586,4 +587,68 @@ test("long replies: Antigravity intermediate and both final report types keep th
   });
   await f.call("claude_stop_event", { session_id: SECOND_ORIGIN, last_assistant_message: message });
   checkOriginal(f.store.getClaudeTask(SECOND_ORIGIN).pendingCodexDeliveries[0].text, message);
+});
+
+test("long replies: a changed rollout cannot turn a cached prefix into an original", async (t) => {
+  const { readCodexRolloutTail, readCodexTerminalReply } = await import("../shared/codex-relay.mjs");
+  const f = setup(t);
+  const at = Date.now();
+  f.end("one", at, at + 10, "x".repeat(16000) + "END");
+  const turn = readCodexRolloutTail(f.rolloutPath).turns.get("one");
+  assert.equal(readCodexTerminalReply(f.rolloutPath, turn), "x".repeat(16000) + "END");
+  const raw = fs.readFileSync(f.rolloutPath, "utf8");
+  fs.writeFileSync(f.rolloutPath, raw.replace("END", "NEW"));
+  assert.equal(readCodexTerminalReply(f.rolloutPath, turn), null);
+});
+
+test("long replies: event-only exec recovery and Claude log fallback retain full text", async (t) => {
+  const f = setup(t);
+  const { codexExecSidecarPaths } = await import("../shared/codex-hygiene.mjs");
+  const outputPath = path.join(f.dir, "cdx-event-turn1.md");
+  const msg = "  " + "数据🧪".repeat(4500) + "尾部\n";
+  const events = [{ type: "item.completed", item: { type: "agent_message", text: msg } }, { type: "turn.completed" }];
+  fs.writeFileSync(codexExecSidecarPaths(outputPath).eventsPath, events.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const claudeLog = path.join(f.dir, "claude.jsonl");
+  fs.writeFileSync(claudeLog, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: msg }] } }) + "\n");
+  await f.store.mutate((d) => {
+    const task = { turnSeq: 1, status: "running", awaitingReply: true, replyTarget: { kind: "claude", sessionId: ORIGIN } };
+    d.codexTasks[TID] = { ...task, taskId: "cdx-event", codexThreadId: TID, outputPath, execTurnSeq: 1, mode: "exec" };
+    d.claudeTasks[SECOND_ORIGIN] = { ...task, claudeSessionId: SECOND_ORIGIN, autoNotify: true };
+  });
+  assert.equal((await f.ctrl.runMaintenanceTick()).execReconciled, 1);
+  await f.call("claude_stop_event", { session_id: SECOND_ORIGIN, transcript_path: claudeLog });
+  assert.equal(f.deliveries.length, 2);
+  for (const item of f.deliveries) checkOriginal(item.text, msg);
+});
+
+test("long replies: rollout without terminal text uses only its own response items", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  const start = f.store.getCodexTask(TID).turnStartedAt;
+  f.begin("original", start + 1, "app_tool_create_thread");
+  const body = "当轮".repeat(8000) + "🧪";
+  const assistant = (text) => JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text }] } }) + "\n";
+  fs.appendFileSync(f.rolloutPath, assistant(body));
+  f.end("original", start + 1, start + 50, null);
+  f.begin("later", start + 100);
+  fs.appendFileSync(f.rolloutPath, assistant("a newer turn"));
+  f.advanceTo(start + 61_000);
+  assert.equal((await f.ctrl.runMaintenanceTick()).rolloutReconciled, 1);
+  checkOriginal(f.deliveries[0].text, body);
+});
+
+test("long replies: normal exec completion reuses the output produced for that turn", async (t) => {
+  const message = "本轮独立文件".repeat(3000) + "末尾";
+  let output;
+  const f = setup(t, { launchCodexExec: ({ outputPath }) => {
+    output = outputPath;
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, message);
+    return { pid: 10101, threadIdPromise: Promise.resolve(TID), completion: Promise.resolve({ threadId: TID, outcome: "completed", output: message, ok: true }) };
+  } });
+  await f.dispatch({ mode: "exec" });
+  for (let i = 0; i < 100 && !f.deliveries.length; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(checkOriginal(f.deliveries[0].text, message), output);
+  assert.equal(fs.existsSync(path.join(f.dir, "replies")), false);
 });

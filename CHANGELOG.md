@@ -9,6 +9,7 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 - `model_check` argument on dispatch tools targeting Codex or Claude, and the `AGENT_BATON_MODEL_CHECK=0` environment variable to turn the check off.
 
 ### Changed
+- Long task reports and Antigravity updates now point to the original reply for that delivery. Codex recovery checks the matching turn, and long takeover notices identify the current status entry.
 - Project memory identifies bounded previews and omitted topic names. Handoffs resolve the current document against the target project and distinguish missing or unreadable documents from available ones.
 - Codex Desktop Relay now reports Stop hook trust, recovers missing completions from the local rollout, and forwards user-initiated follow-ups to the original sender. It routes nested working directories through the nearest registered local project and backs off repeated idle polls.
 - Codex status and model verification now count desktop-created main requests without treating generated thread titles as evidence of the served model.

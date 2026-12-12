@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { findCodexExecutable, getCodexHomeDir, getDefaultCodexModel, getStateDir } from "./protocol.mjs";
+import { findCodexExecutable, getCodexHomeDir, getDefaultCodexModel, getStateDir, stopMessage } from "./protocol.mjs";
 import { materializeLongText, sanitizeChildEnv } from "./runtime-env.mjs";
 
 const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
@@ -294,13 +294,13 @@ export function parseCodexExecEvents(text) {
     if (!out.threadId && typeof tid === "string" && tid.trim()) out.threadId = tid.trim();
     if (ev?.type === "item.completed" && ev?.item?.type === "agent_message" && typeof ev?.item?.text === "string") {
       out.sawAgentMessage = true;
-      out.lastAgentMessage = ev.item.text.trim();
+      out.lastAgentMessage = stopMessage(ev.item.text);
     }
     if (ev?.type === "turn.completed") {
       out.sawTurnCompleted = true;
       if (typeof ev?.last_agent_message === "string" && ev.last_agent_message.trim()) {
         out.sawAgentMessage = true;
-        out.lastAgentMessage = ev.last_agent_message.trim();
+        out.lastAgentMessage = stopMessage(ev.last_agent_message);
       }
     }
     if (ev?.type === "turn.failed" || ev?.type === "error") {
@@ -324,7 +324,7 @@ export function readCodexExecOutcomeFromFiles({ outputPath, eventsPath = null, s
   let outputFromFile = "";
   try { eventsText = fs.readFileSync(paths.eventsPath, "utf8"); } catch {}
   try { if (paths.stderrPath) stderrText = fs.readFileSync(paths.stderrPath, "utf8"); } catch {}
-  try { if (outputPath && fs.existsSync(outputPath)) outputFromFile = fs.readFileSync(outputPath, "utf8").trim(); } catch {}
+  try { if (outputPath && fs.existsSync(outputPath)) outputFromFile = stopMessage(fs.readFileSync(outputPath, "utf8")); } catch {}
   const parsed = parseCodexExecEvents(eventsText);
   const output = outputFromFile || parsed.lastAgentMessage;
   if (parsed.turnFailed && !parsed.sawTurnCompleted) {
@@ -478,7 +478,7 @@ export function launchPersistentCodexExec({
       if (!discoveredThreadId) resolveThreadId(null);
       let outputFromFile = "";
       try {
-        if (fs.existsSync(outputPath)) outputFromFile = fs.readFileSync(outputPath, "utf8").trim();
+        if (fs.existsSync(outputPath)) outputFromFile = stopMessage(fs.readFileSync(outputPath, "utf8"));
       } catch {}
       const output = outputFromFile || live.lastAgentMessage;
       const durationMs = Date.now() - startedAt;

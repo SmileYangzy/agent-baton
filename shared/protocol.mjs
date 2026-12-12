@@ -18,6 +18,13 @@ export const BRIDGE_VERSION = "1.0.0";
 export const BRIDGE_BUILD = "1.0.0";
 export const DEFAULT_MODEL = "gemini-4-neon-xhigh";
 export const MAX_IPC_BYTES = 4 * 1024 * 1024;
+export const MAX_REPLY_CHARS = 6000;
+
+// Retain original whitespace for long replies that may be saved verbatim. Short messages keep their legacy trim.
+export function stopMessage(value, limit = MAX_REPLY_CHARS) {
+  if (typeof value !== "string" || !value.trim()) return "";
+  return value.length > limit ? value : value.trim();
+}
 
 // Models the review council picks when the caller leaves them out. The built-in values are bare model ids; set the
 // variables to route through a gateway (for example with a provider prefix such as "provider/gpt-6.2-sol").
@@ -954,13 +961,16 @@ export function readClaudeTranscriptLastAssistant(transcriptPath, { minLineIndex
         if (obj.type !== "assistant") continue;
         const content = obj.message?.content;
         if (typeof content === "string" && content.trim()) {
-          lastText = content.trim();
+          lastText = stopMessage(content);
         } else if (Array.isArray(content)) {
           const parts = content
             .filter((c) => c && typeof c === "object" && c.type === "text" && typeof c.text === "string")
-            .map((c) => c.text.trim())
-            .filter(Boolean);
-          if (parts.length > 0) lastText = parts.join("\n");
+            .map((c) => c.text)
+            .filter((text) => text.trim());
+          if (parts.length > 0) {
+            const joined = parts.join("\n");
+            lastText = joined.length > MAX_REPLY_CHARS ? joined : parts.map((text) => text.trim()).join("\n");
+          }
         }
       } catch {}
     }
@@ -1075,7 +1085,7 @@ export function readTranscriptInfo(transcriptPath, { minStepIndex = -1 } = {}) {
           latestReply = {
             stepIndex: step,
             model: obj.model || lastModel || null,
-            content: obj.content.trim(),
+            content: stopMessage(obj.content),
             createdAt: obj.created_at || null,
           };
         }

@@ -105,6 +105,7 @@ A follow-up keeps the tier of the thread's previous turn. The setting applies to
 | `broker.pid`, `broker-path.txt` | The running broker |
 | `codex-runs/` | Output, event stream and stderr of each `codex exec` turn |
 | `briefs/` | Briefs too long for a command line |
+| `replies/` | Original long replies when no matching per-turn output file is available. These private local files can contain sensitive text; retain them while queued deliveries or recipients need them. |
 | `transcripts/` | Exported conversation skeletons |
 | `spool-stops/`, `spool-claude-stops/`, `spool-codex-stops/` | Stop events from Antigravity, Claude and Codex saved while the broker was unreachable; replayed when it starts |
 
