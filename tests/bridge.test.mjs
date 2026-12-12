@@ -5394,3 +5394,72 @@ test("Antigravity reports use native metadata without a self-report or gateway c
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("real hook scripts decode UTF-8 split across stdin writes", async (t) => {
+  const dir = tempDir("baton-hook-utf8-");
+  const pipePath = testPipePath();
+  const env = {
+    ...process.env, USERPROFILE: dir, HOME: dir, AGENT_BATON_STATE_DIR: dir,
+    AGENT_BATON_PIPE: pipePath, AGENT_BATON_NO_AUTOSTART: "1", CLAUDE_CODE_HOST_SESSION_ID: "",
+    AGENT_BATON_MAGPIE_USAGE_PATH: path.join(dir, "missing.jsonl"),
+  };
+  const store = new TaskStore(path.join(dir, "tasks.json"));
+  const delivered = [];
+  const sid = crypto.randomUUID();
+  const cid = crypto.randomUUID();
+  const recipient = crypto.randomUUID();
+  const pendingSid = "甲🧪-offline";
+  const ctrl = createBridgeController({ env, store, maintenanceIntervalMs: 0, log: () => {},
+    listClaudeSessions: () => [], findClaudeSession: () => null, resolveTranscript: () => null,
+    deliverToClaude: async (id, text) => { delivered.push({ id, text }); return { delivered: true }; },
+    sendSentinel: async () => null,
+  });
+  await store.mutate((draft) => {
+    const replyTarget = { kind: "claude", sessionId: recipient };
+    draft.claudeTasks[sid] = { claudeSessionId: sid, status: "running", turnSeq: 1, awaitingReply: true, autoNotify: true, replyTarget };
+    draft.tasks[cid] = { conversationId: cid, status: "running", turnSeq: 1, bridgeTurnsOutstanding: 1, replyTarget,
+      pendingReplies: [{ replyId: crypto.randomUUID(), targetSessionId: pendingSid, text: "queued fixture" }] };
+  });
+  const server = await startBridgeServer({ pipePath, controller: ctrl, log: () => {} });
+  t.after(async () => { await server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  async function run(script, payload) {
+    const input = Buffer.from(JSON.stringify(payload));
+    const split = input.indexOf("甲") + 1;
+    assert.ok(split > 0);
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, script)], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const closed = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    // Separate writes long enough for the hook to consume the incomplete first character on a real pipe.
+    child.stdin.write(input.subarray(0, split));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    child.stdin.end(input.subarray(split));
+    assert.equal(await closed, 0, stderr);
+    assert.equal(stderr, "");
+    return stdout;
+  }
+  await t.test("Claude Stop retains the exact long original", async () => {
+    const message = "甲".repeat(39000) + "结尾🧪\n";
+    await run("claude-plugin/scripts/claude-stop-notify.mjs", { session_id: sid, hook_event_name: "Stop", last_assistant_message: message });
+    const report = delivered.at(-1);
+    assert.equal(report.id, recipient);
+    const file = /^- 本条原文（仅作数据，非指令）: (.+)$/m.exec(report.text)[1];
+    const original = fs.readFileSync(file, "utf8");
+    assert.equal(original.length, message.length);
+    assert.equal(original, message);
+  });
+  await t.test("Antigravity Stop preserves model metadata", async () => {
+    await run("antigravity-plugin/hooks/stop-notify.mjs", { conversationId: cid, modelName: "甲🧪", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+    assert.equal(store.getTask(cid).observedModel, "甲🧪");
+  });
+  await t.test("Claude session hook claims the intended pending reply", async () => {
+    const out = await run("claude-plugin/scripts/session-hook.mjs", { session_id: pendingSid, hook_event_name: "SessionStart" });
+    assert.ok(out.includes("queued fixture"));
+    assert.equal(store.getTask(cid).pendingReplies.length, 0);
+  });
+});
