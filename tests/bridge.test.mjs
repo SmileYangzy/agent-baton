@@ -1377,6 +1377,7 @@ test("back-to-back council_start orchestrates parallel agy + codex + claude memb
     assert.equal(started.members.length, 3);
     assert.equal(codexCalls.length, 1);
     assert.equal(codexCalls[0].attachments[0].kind, "image");
+    assert.equal(codexCalls[0].model, "provider/gpt-6.2-astra");
 
     // 1st member finishes (neon) -> no wakeup yet!
     const r1 = await ctrl.handleAction("stop_event", { conversationId: neonCid, transcriptPath: neonTp, modelName: "gemini-4-neon-xhigh", terminationReason: "NO_TOOL_CALL", fullyIdle: true });
@@ -2345,6 +2346,7 @@ test("project memory and formal handoff provide full-file paths through all thre
       return { code: 0, timedOut: false, stdout: `backgrounded · ${bgSid.slice(0, 8)} · fixture`, stderr: "" };
     },
     listProjects: () => [{ id: "fixture", name: "Fixture", folders: [parent] }],
+    inspectClaudeTrust: (cwd) => inspectClaudeWorkspaceTrust(cwd, testEnv),
     listClaudeSessions: () => (claudeLaunches.length ? [{ pid: 1, sessionId: bgSid, cwd: parent, name: "fixture", entrypoint: "cli" }] : []),
     findClaudeSession: () => null,
     findCodexRollout: async (id) => (id === codexThreadId ? { rolloutPath: codexLog } : null),

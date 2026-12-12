@@ -26,4 +26,4 @@ Antigravity 桌面端无内置跨会话 `MEMORY.md` 索引；接手任何项目�
 ```
 read_project_memory({ cwd: "E:\\Research\\..." })
 ```
-即可一次性读取该项目的 `HANDOFF_NOW.md`、`HANDOFF.md` 及对应 Claude `~/.claude/projects/.../memory/MEMORY.md` 与专题文档目录。
+按目标子项目的 `cwd` 定位 `HANDOFF_NOW.md`（仅在不存在时用 `HANDOFF.md`）和映射的 `MEMORY.md`。`truncated: true` 表示只有预览；用本地工具按 `files[].path` 绝对路径完整读取，必要时分段读到末尾。主题名未列完时，继续列取 `claudeMemoryDir`。

@@ -226,7 +226,7 @@ Claude Desktop puts idle tabs to sleep. A reply for a sleeping tab waits in the 
 
 ### Main-controller handoff
 
-`agy_handoff` (Claude → Antigravity) and `handoff_to_claude` (Antigravity or Codex → Claude) start a new lead conversation that talks to you directly instead of reporting back. Its brief includes your `HANDOFF_NOW.md`, the recent turns, the previous lead's raw log and an exported skeleton of the whole conversation, plus a two-item checklist; tasks in progress are re-homed to the new lead.
+`agy_handoff` (Claude → Antigravity) and `handoff_to_claude` (Antigravity or Codex → Claude) start a new lead conversation that talks to you directly instead of reporting back. The brief points to the current handoff document by absolute path. Open it locally and read through the end, in sections if necessary. The recent-turn previews, raw log, conversation skeleton and checklist are supplementary. [Project memory](docs/tools.md#project-memory-and-handoffs) uses bounded previews, not unlimited file transfers.
 
 ## Opening sidebar conversations
 
@@ -255,7 +255,7 @@ Most setups need no configuration. The settings people change most often:
 | `AGENT_BATON_MODEL_CHECK=0` | Turn the [model check](#model-check) off: briefs no longer ask for the running model and reports leave out the check line (a per-call `model_check` still wins) |
 | `AGENT_BATON_LARK_CLI` | Path to `lark-cli` for Feishu/Lark notifications |
 | `AGENT_BATON_NO_AUTOSTART=1` | Never let a plugin start the broker |
-| `AGENT_BATON_COUNCIL_CODEX_MODEL`, `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_DEFAULT_CODEX_MODEL` | Models of the default review council (defaults `gpt-6.2-astra`, `claude-opus-5-5`, `gpt-6.2-sol`); set them when your gateway expects its own route names |
+| `AGENT_BATON_COUNCIL_CODEX_MODEL`, `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_DEFAULT_CODEX_MODEL` | Models of the default review council (defaults `gpt-6.3-astra`, `claude-opus-5-5`, `gpt-6.2-sol`); set them when your gateway expects its own route names |
 
 Every variable, the notification settings and the files in the state folder are described in [docs/configuration.md](docs/configuration.md).
 

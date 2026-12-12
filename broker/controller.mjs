@@ -1147,6 +1147,7 @@ export function createBridgeController({
     }
     const stageStartMs = toMs(skeleton?.startedAt);
     const check = inspectHandoffChecklist({ cwd, handoffFile, texts, stageStartMs, env });
+    info.handoffDocument = check.handoffDocument;
     info.checklist = {
       memoryDir: check.memory.dir,
       memoryUpdatedSinceStage: check.memory.updatedSinceStage.map((s) => s.name),
@@ -1156,6 +1157,7 @@ export function createBridgeController({
     };
     const appendix = formatHandoffAppendix({
       outgoingLabel: label,
+      handoffDocument: check.handoffDocument,
       rawLogPath: info.rawLogPath,
       rawBytes,
       skeleton,
@@ -3153,9 +3155,10 @@ export function createBridgeController({
           ? await buildHandoffContext({
               outgoingKind: isCodexOrigin ? "codex" : "claude",
               outgoingId: isCodexOrigin ? originCodexThreadId : originSessionId,
-              cwd: resolvedCwd,
+              cwd: payload.cwd || matched?.folders?.[0] || null,
               handoffFile: payload.handoffFile || null,
-              texts: [prompt, payload.summary || ""],
+              // A formal packet may mention stale paths in its history or summary. Only infer from plain dispatches.
+              texts: payload.summary === undefined ? [prompt] : [],
             })
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
@@ -4327,9 +4330,9 @@ export function createBridgeController({
           ? await buildHandoffContext({
               outgoingKind: isCodexOrigin ? "codex" : "agy",
               outgoingId: isCodexOrigin ? originCodexThreadId : originAgyId,
-              cwd,
+              cwd: payload.cwd ? cwd : null,
               handoffFile: payload.handoffFile || null,
-              texts: [prompt, payload.summary || ""],
+              texts: payload.summary === undefined ? [prompt] : [],
             })
           : null;
         const promptBody = handoffContext ? `${prompt}\n\n${handoffContext.appendix}` : prompt;
@@ -5443,15 +5446,14 @@ export function createBridgeController({
           "[主控交棒包 · Claude → Antigravity]",
           `- 原 Claude 主控会话ID: ${originSessionId}`,
           `- 工作目录: ${cwd}`,
-          handoffFile ? `- HANDOFF 文档: ${handoffFile}${fs.existsSync(handoffFile) ? "（存在，请优先阅读）" : "（路径未找到，请按下方摘要接手）"}` : null,
           `- 本会话已设置为 \`auto_notify: false\`：你作为新主控直接与用户对话，结束后不会回戳已耗尽额度的原 Claude 标签。`,
           summary ? `\n### 交棒说明\n${summary}` : null,
           activeOwned.length > 0
             ? `\n### 已过户给你接管的在途子任务（共 ${activeOwned.length} 个，完成后会自动回传到本会话）\n`
               + activeOwned.map((t) => `- \`${t.conversationId}\` | ${t.title} | 状态=${t.status} | 模型=${t.observedModel || t.requestedModel}`).join("\n")
             : "\n### 在途子任务\n当前无在途子任务。",
-          recentTurnsText ? `\n### 原主控最近 ${includeRecentTurns} 轮上下文摘要\n${recentTurnsText}` : null,
-          "\n请先快速阅读 HANDOFF 文档（如有）与当前工作区状态，然后直接向用户确认已接手及下一步行动计划。",
+          recentTurnsText ? `\n### 原主控最近 ${includeRecentTurns} 轮历史预览（可能截断）\n${recentTurnsText}` : null,
+          "\n请先按附录核对当前交接文档与工作区状态，再向用户确认接手及下一步。",
         ].filter(Boolean).join("\n");
 
         const activeOwnedBeforeIds = new Set(activeOwned.map((t) => t.conversationId));
@@ -5516,7 +5518,7 @@ export function createBridgeController({
 
         return {
           ...created,
-          handoffFile,
+          handoffFile: created.handoffAppendix?.handoffDocument.path ?? null,
           reboundForward: rebindResult.reboundForward,
           flushedCount: rebindResult.flushedCount + completedDuringHandoff,
         };
@@ -5572,15 +5574,14 @@ export function createBridgeController({
             ? `- 原 Codex 线程ID: ${originCodexThreadId}`
             : `- 原 Antigravity 主控会话ID: ${originAgyId}`,
           `- 工作目录: ${cwd}`,
-          handoffFile ? `- HANDOFF 文档: ${handoffFile}${fs.existsSync(handoffFile) ? "（存在，请优先阅读）" : "（路径未找到，请按下方摘要接手）"}` : null,
           `- 本会话已设置为 \`auto_notify: false\`：你作为新主控直接与用户对话，结束后不会回戳原 ${isCodexOrigin ? "Codex" : "Antigravity"} 会话。`,
           summary ? `\n### 交棒说明\n${summary}` : null,
           activeOwned.length > 0
             ? `\n### 待过户接管的在途子任务（共 ${activeOwned.length} 个）\n`
               + activeOwned.map((t) => `- \`${t.id}\` (${t.kind}) | ${t.title} | 状态=${t.status}`).join("\n")
             : "\n### 在途子任务\n当前无在途子任务。",
-          recentTurnsText ? `\n### 原主控最近 ${includeRecentTurns} 轮上下文摘要\n${recentTurnsText}` : null,
-          "\n请先快速阅读 HANDOFF 文档（如有）与当前工作区状态，然后直接向用户确认已接手及下一步行动计划。",
+          recentTurnsText ? `\n### 原主控最近 ${includeRecentTurns} 轮历史预览（可能截断）\n${recentTurnsText}` : null,
+          "\n请先按附录核对当前交接文档与工作区状态，再向用户确认接手及下一步。",
         ].filter(Boolean).join("\n");
 
         const created = await handleAction("claude_new_task", {
@@ -5616,7 +5617,7 @@ export function createBridgeController({
 
         return {
           ...created,
-          handoffFile,
+          handoffFile: created.handoffAppendix?.handoffDocument.path ?? null,
           reboundForward: rebindResult.reboundForward || [],
           reboundReverse: rebindResult.reboundReverse || [],
           reboundCodex: rebindResult.reboundCodex || [],
