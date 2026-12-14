@@ -1,3 +1,4 @@
+import { desktopDraft, desktopDraftTool, VISIBILITY_PARAM } from "../shared/desktop-draft.mjs";
 import { BRIDGE_VERSION, HANDOFF_FILE_INPUT_DESCRIPTION, PROJECT_MEMORY_TOOL_DESCRIPTION, callBridge } from "../shared/protocol.mjs";
 import { startMcpStdioServer } from "../shared/mcp-stdio.mjs";
 
@@ -16,6 +17,7 @@ startMcpStdioServer({
     "For Antigravity-originated collaboration with Claude: use claude_list_sessions, claude_send_message, or claude_new_task (passing your current Antigravity Conversation ID from <user_information>); when Claude finishes its turn, Claude's Stop hook automatically delivers the answer back into this Antigravity conversation.",
   ].join(" "),
   tools: [
+    desktopDraftTool,
     {
       name: "get_origin_task",
       description: "Check whether the current Antigravity conversation was dispatched by Claude Desktop and inspect its origin metadata.",
@@ -132,10 +134,11 @@ startMcpStdioServer({
             type: "string",
             description: "Optional reasoning effort ('low', 'medium', 'high', 'xhigh', 'max').",
           },
+          visibility: VISIBILITY_PARAM,
           mode: {
             type: "string",
             enum: ["auto", "desktop_relay", "background"],
-            description: "Launch mode: 'auto' (default: dedicated relay tab if live, else background), 'desktop_relay' (new visible Claude Desktop tab via the relay tab, relay_session_id, or an idle non-worker tab), or 'background' (official `claude --bg`).",
+            description: "Launch mode: 'auto' (default: dedicated relay tab if live, else background), 'desktop_relay' (new visible Claude Desktop tab via the dedicated relay tab or an explicit relay_session_id), or 'background' (official `claude --bg`).",
           },
           relay_session_id: {
             type: "string",
@@ -202,10 +205,11 @@ startMcpStdioServer({
             type: "string",
             description: "Optional reasoning effort ('low', 'medium', 'high', 'xhigh', 'max').",
           },
+          visibility: VISIBILITY_PARAM,
           mode: {
             type: "string",
             enum: ["auto", "desktop_relay", "background"],
-            description: "Launch mode: 'auto' (default: dedicated relay tab if live, else background), 'desktop_relay', or 'background'.",
+            description: "Handoff auto requires a dedicated or explicit relay. Choose background explicitly to opt out.",
           },
           relay_session_id: {
             type: "string",
@@ -424,6 +428,7 @@ startMcpStdioServer({
             items: { type: "string", enum: ["iab", "chrome", "desktop_control", "human_takeover"] },
             description: "Declare desktop host capabilities needed (e.g. ['iab'] for Codex built-in browser or ['desktop_control'] for Computer Use).",
           },
+          visibility: VISIBILITY_PARAM,
           mode: { type: "string", enum: ["auto", "desktop_relay", "exec"] },
           attachments: { type: "array", items: { type: "string" } },
           timeout_sec: { type: "integer" },
@@ -492,6 +497,7 @@ startMcpStdioServer({
     },
   ],
   handlers: {
+    bridge_desktop_draft: args => desktopDraft(args),
     async get_origin_task(args) {
       return await callBridge("task_status", { conversationId: args.conversation_id });
     },
@@ -519,13 +525,14 @@ startMcpStdioServer({
       }, { timeoutMs: 30_000 });
     },
     async claude_new_task(args) {
-      return await callBridge("claude_new_task", {
+      return await callBridge("routed_claude_new_task", {
         conversationId: args.conversation_id,
         prompt: args.prompt,
         cwd: args.cwd || process.cwd(),
         title: args.title,
         model: args.model,
         effort: args.effort,
+        visibility: args.visibility,
         mode: args.mode || "auto",
         relaySessionId: args.relay_session_id,
         excludeRelaySessionIds: Array.isArray(args.exclude_relay_session_ids) ? args.exclude_relay_session_ids : undefined,
@@ -537,7 +544,7 @@ startMcpStdioServer({
       }, { timeoutMs: 60_000 });
     },
     async handoff_to_claude(args) {
-      return await callBridge("handoff_to_claude", {
+      return await callBridge("routed_handoff_to_claude", {
         originKind: "agy",
         conversationId: args.conversation_id,
         cwd: args.cwd || process.cwd(),
@@ -546,6 +553,7 @@ startMcpStdioServer({
         summary: args.summary,
         model: args.model,
         effort: args.effort,
+        visibility: args.visibility,
         mode: args.mode || "auto",
         relaySessionId: args.relay_session_id,
         excludeRelaySessionIds: Array.isArray(args.exclude_relay_session_ids) ? args.exclude_relay_session_ids : undefined,
@@ -647,7 +655,7 @@ startMcpStdioServer({
       }, { timeoutMs: 120_000 });
     },
     async codex_new_task(args) {
-      return await callBridge("codex_new_task", {
+      return await callBridge("routed_codex_new_task", {
         originKind: "agy",
         conversationId: args.conversation_id,
         prompt: args.prompt,
@@ -658,6 +666,7 @@ startMcpStdioServer({
         serviceTier: args.service_tier,
         sandbox: args.sandbox,
         requires: Array.isArray(args.requires) ? args.requires : undefined,
+        visibility: args.visibility,
         mode: args.mode || "auto",
         attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
         timeoutSec: args.timeout_sec,

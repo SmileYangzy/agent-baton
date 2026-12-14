@@ -50,6 +50,156 @@ function setup(t, injected = {}) {
   return { ctrl, store, dir, env, deliveries, rolloutPath, call, dispatch, bind, receive, begin, end, stop, advanceTo: (ms) => { now = ms; } };
 }
 
+test("Routing: a late ACK or retry cannot take over a newer Codex turn", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  f.begin("first", f.store.getCodexTask(TID).turnStartedAt + 1, "app_tool_create_thread");
+  await f.stop("first", "done");
+  const next = await f.call("codex_send_message", { claudeSessionId: ORIGIN, codexThreadId: TID, prompt: "next" });
+  await f.receive();
+  const prior = "stale-send";
+  await f.store.mutate(d => {
+    d.codexRelayJobs[prior] = { ...d.codexRelayJobs[next.deliveryId], deliveryId: prior, dispatchedAtMs: Date.now() - 300_000 };
+  });
+  const current = () => f.call("codex_task_status", { codexThreadId: TID });
+  assert.equal((await current()).phase, "dispatched");
+  const stale = { deliveryId: prior, relayThreadId: RELAY };
+  await assert.rejects(f.call("codex_relay_ack", { ...stale, ok: false, retry: true }), /no longer|stale/i);
+  await f.call("codex_relay_ack", { ...stale, ok: true });
+  assert.equal((await current()).phase, "dispatched");
+  assert.equal(f.store.getCodexTask(TID).codexSendDeliveryId, next.deliveryId);
+});
+
+test("Routing: Codex follow-up requeue and reclaim track the exact active delivery", async (t) => {
+  const f = setup(t);
+  await f.bind(await f.dispatch());
+  f.begin("first", f.store.getCodexTask(TID).turnStartedAt + 1, "app_tool_create_thread");
+  await f.stop("first", "done");
+  const follow = await f.call("codex_send_message", { claudeSessionId: ORIGIN, codexThreadId: TID, prompt: "next" });
+  const ack = { deliveryId: follow.deliveryId, relayThreadId: RELAY };
+  const state = async () => {
+    const r = await f.call("codex_task_status", { codexThreadId: TID });
+    return [r.task.status, r.phase];
+  };
+  assert.equal((await f.receive()).jobs[0].deliveryId, follow.deliveryId);
+  await f.store.mutate(d => { d.codexRelayJobs[follow.deliveryId].dispatchedAtMs = Date.now() - 300_000; });
+  assert.deepEqual(await state(), ["needs_reconcile", "needs_reconcile"]);
+  assert.equal((await f.call("codex_relay_ack", { ...ack, ok: false, retry: true })).requeued, true);
+  assert.deepEqual(await state(), ["waiting_for_desktop", "queued"]);
+  const claimed = (await f.receive()).jobs;
+  assert.deepEqual(claimed.map(j => j.deliveryId), [follow.deliveryId]);
+  assert.deepEqual(await state(), ["relaying", "dispatched"]);
+  await f.call("codex_relay_ack", { ...ack, ok: true });
+  assert.deepEqual(await state(), ["running", "created"]);
+  assert.equal(f.store.getCodexTask(TID).turnSeq, 2);
+});
+
+test("Routing: a background launch without a thread ID is not yet a created Codex thread", async (t) => {
+  const f = setup(t, { launchCodexExec: () => ({ threadIdPromise: Promise.resolve(null), completion: new Promise(() => {}) }) });
+  const task = await f.dispatch({ mode: "exec" });
+  assert.equal(task.codexThreadId, null);
+  assert.equal(task.phase, "dispatched");
+  assert.equal((await f.call("codex_task_status", { taskId: task.taskId })).phase, "dispatched");
+});
+
+test("Routing: immediate resume after Stop waits for the exec writer to close before reserving a turn", async (t) => {
+  const releases = [], starts = [];
+  const f = setup(t, { launchCodexExec: opts => {
+    starts.push(opts.resumeThreadId || TID);
+    const completion = new Promise(resolve => releases.push(() => resolve({ threadId: TID, outcome: "completed", output: "done" })));
+    return { threadIdPromise: Promise.resolve(opts.resumeThreadId || TID), completion };
+  } });
+  await f.dispatch({ mode: "exec" });
+  for (const turn of [1, 2]) {
+    await f.stop(`hook-${turn}`, "done");
+    assert.equal(f.store.getCodexTask(TID).status, "completed");
+    const resume = f.call("codex_send_message", { claudeSessionId: ORIGIN, codexThreadId: TID, prompt: "next" });
+    await new Promise(setImmediate);
+    assert.equal(f.store.getCodexTask(TID).turnSeq, turn, "Stop may run before the writer exits");
+    assert.equal(starts.length, turn);
+    releases[turn - 1]();
+    assert.equal((await resume).turnSeq, turn + 1);
+    assert.equal(starts.length, turn + 1);
+  }
+  releases.at(-1)();
+  await new Promise(setImmediate);
+  await f.store.mutate(() => {});
+  assert.equal(f.deliveries.length, 3);
+});
+
+test("Routing: online is not a receipt; only the particular job being claimed counts", async (t) => {
+  const f = setup(t);
+  await f.receive();
+  const job = await f.dispatch();
+  const phase = async () => (await f.call("codex_task_status", { taskId: job.taskId })).phase;
+  assert.equal(job.relayOnline, true);
+  assert.equal(job.phase, "queued");
+  assert.equal(await phase(), "queued");
+  assert.equal((await f.receive()).jobs[0].deliveryId, job.deliveryId);
+  assert.equal(await phase(), "dispatched");
+  await f.call("codex_relay_ack", { relayThreadId: RELAY, deliveryId: job.deliveryId, codexThreadId: TID });
+  assert.equal(await phase(), "created");
+  f.begin("one", f.store.getCodexTask(TID).turnStartedAt + 1, "app_tool_create_thread");
+  await f.stop("one", "result");
+  assert.equal(await phase(), "returned");
+  const follow = await f.call("codex_send_message", { codexThreadId: TID, claudeSessionId: ORIGIN, prompt: "again" });
+  assert.equal(follow.mode, "desktop_relay");
+  assert.equal(follow.phase, "queued");
+  assert.equal(await phase(), "queued");
+  assert.equal((await f.receive()).jobs[0].targetThreadId, TID);
+  assert.equal(await phase(), "dispatched");
+});
+
+test("Routing: required queues, preferred reports fallback, background never takes the desktop", async (t) => {
+  let launches = 0;
+  const f = setup(t, { launchCodexExec: () => {
+    launches++;
+    return { threadIdPromise: Promise.resolve(`exec-${launches}`), completion: new Promise(() => {}) };
+  } });
+  const send = (visibility, extra) => f.dispatch({ mode: "auto", visibility, ...extra });
+  const required = await send("required");
+  assert.equal(required.phase, "queued");
+  assert.equal(required.mode, "desktop_relay");
+  assert.equal((await send("preferred", { requires: ["iab"] })).phase, "queued");
+  await assert.rejects(send("required", { mode: "exec" }), /conflict/i);
+  await assert.rejects(send("background", { requires: ["human_takeover"] }), /desktop/i);
+  await assert.rejects(send("important"), /visibility/);
+  assert.equal(launches, 0);
+  const plain = await send("preferred");
+  assert.equal(plain.mode, "exec");
+  assert.equal(plain.fallbackReason, "relay_offline");
+  assert.equal(plain.phase, "created");
+  assert.equal((await f.receive()).jobs.length, 2);
+  assert.equal((await send("background")).mode, "exec");
+  assert.equal((await send("preferred")).mode, "desktop_relay");
+  assert.equal(launches, 2);
+});
+
+test("Routing: Codex status separates the current result from delivery and an old ACK", async (t) => {
+  const f = setup(t, { deliverToClaude: async () => ({ delivered: false, reason: "offline" }) });
+  const job = await f.dispatch();
+  const status = async () => (await f.call("codex_task_status", { taskId: job.taskId })).phase;
+  assert.equal(await status(), "queued");
+  await f.bind(job);
+  assert.equal(await status(), "created");
+  f.begin("first", f.store.getCodexTask(TID).turnStartedAt + 1, "app_tool_create_thread");
+  await f.stop("first", "first");
+  assert.equal(await status(), "completed");
+  const first = f.store.getCodexTask(TID).lastReplyId;
+  await f.call("codex_send_message", { codexThreadId: TID, prompt: "follow", claudeSessionId: ORIGIN });
+  const [follow] = (await f.receive()).jobs;
+  await f.call("codex_relay_ack", { relayThreadId: RELAY, deliveryId: follow.deliveryId, codexThreadId: TID });
+  f.begin("second", f.store.getCodexTask(TID).turnStartedAt + 1, "app_tool_send_message");
+  await f.stop("second", "second");
+  const second = f.store.getCodexTask(TID).lastReplyId;
+  assert.notEqual(first, second);
+  await f.call("ack_pending", { sessionId: ORIGIN, replyIds: [first] });
+  assert.equal(await status(), "completed");
+  await f.call("ack_pending", { sessionId: ORIGIN, replyIds: [second] });
+  assert.equal(await status(), "returned");
+  assert.equal((await f.call("codex_task_status")).tasks[0].phase, "returned");
+});
+
 test("A: Desktop dispatch reports hook trust and caches by hooks.json size and mtime", async (t) => {
   let probes = 0;
   const f = setup(t, { checkCodexStopHook: async () => ({ trustStatus: ++probes === 1 ? "modified" : "trusted" }) });

@@ -22,4 +22,4 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Run the test suite
-        run: node --test tests/bridge.test.mjs
+        run: npm test

@@ -234,13 +234,19 @@ Claude Desktop puts idle tabs to sleep. A reply for a sleeping tab waits in the 
 |---|---|---|
 | **Antigravity** | A native sidebar conversation (no relay tab needed) | — |
 | **Codex** | A native Codex Desktop thread | A persistent `codex exec` thread you can follow up on; it lives in Codex's CLI history rather than the desktop sidebar |
-| **Claude** | A native sidebar session, started with one click | A background session (`claude --bg`) you can import into the sidebar; replies follow the import |
+| **Claude** | A native sidebar session once confirmed and bound | A background session (`claude --bg`) you can import into the sidebar; replies follow the import |
 
-Claude Desktop and Codex Desktop don't let outside programs open sidebar conversations, but a tab inside the app can. Agent Baton therefore keeps one long-lived tab in each app as a relay.
+The table describes ordinary tasks. Choose `visibility` for each new task. For follow-ups, reuse the conversation ID instead.
+
+- `required`: use for important work, handoffs and human takeover. Codex queues the task without a relay. Claude refuses to launch without a dedicated or explicitly selected relay. Neither switches to a background process.
+- `preferred`: try the sidebar first. The response includes `fallbackReason` if the task starts in the background.
+- `background`: run routine checks without a sidebar tab. This conflicts with Codex desktop-only capabilities.
+
+For a manual alternative, ask to prepare a draft, not send it. `bridge_desktop_draft` returns a link by default. Use `open: true` to ask Windows to open the composer, then check the folder and send it yourself. Drafts have no task binding or automatic reply. The URL contains the text and optional folder: leave out secrets. Never create another draft for a queued or unconfirmed job.
 
 **Codex relay tab.** Open a chat tab in Codex Desktop, type `$baton-relay` in the message box and leave the tab open. It waits for jobs and opens a native thread for each one. Tasks that need the built-in browser, Chrome or Computer Use (`requires: ["iab" | "chrome" | "desktop_control" | "human_takeover"]`) always use native Desktop dispatch; they stay queued if the relay is offline. `requires` declares minimum capabilities, not restrictions on tools inside the thread. For nested working directories the relay uses the nearest registered local Codex project. It also pushes replies into Codex threads that started tasks elsewhere.
 
-**Claude relay tab.** In a Claude tab you keep for this purpose, ask *"make this tab the Agent Baton relay tab"* (`bridge_relay_tab` with `action: "set"`). While it is open, new Claude tasks go through it. Claude Desktop doesn't let a tab start a session on a turn that another program triggered, so the relay tab shows the new session as a **proposal card: click it once** and the session starts, binds itself to the task and reports back when it finishes. If nobody starts it within 10 minutes, the sender is told and can retry in background mode.
+**Claude relay tab.** Register a dedicated tab once with `bridge_relay_tab` (`action: "set"`). It needs a live message channel, not a polling loop. Reopen the tab if it sleeps. The broker never borrows an unrelated idle tab. Approve a proposal in the relay tab if prompted. If no new session binds within ten minutes, the next maintenance pass notifies the sender. Check that the first task never started before trying again.
 
 ## Configuration
 
@@ -293,7 +299,7 @@ Codex Desktop has the plugin loaded. The installer updates the loaded copy in pl
 <details>
 <summary><b>A new Claude session didn't show up in the sidebar</b></summary>
 
-Without an open Claude relay tab, Claude tasks run as background sessions; import them from the sidebar, and replies follow the import. With a relay tab, look for the proposal card in that tab and click it.
+Check `claude_task_status`. `awaiting_confirmation` means the relay received the request but no session has bound yet. `expired` indicates a timeout. Background sessions can be imported from the sidebar.
 </details>
 
 <details>
@@ -306,7 +312,7 @@ Only threads opened through the Codex relay tab follow the Fast setting of Codex
 
 - **Windows only for now.** The pipe protocol is portable; the installer, the WMI launcher and the toasts are not.
 - **Report headers and some tool messages are in Chinese.** Translations are welcome.
-- **A Claude sidebar session takes one click** on the relay tab's proposal card (a Claude Desktop rule).
+- **Claude may require confirmation** in the relay tab or when opening a workspace link.
 - **The Antigravity side relies on Antigravity's local plugin, sidecar and agent APIs**, which may change between releases.
 
 ## Development

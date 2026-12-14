@@ -5,10 +5,13 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 ## [Unreleased]
 
 ### Added
+- Per-task `visibility`, explicit fallback reasons and receipt-aware `phase` on status queries. `bridge_desktop_draft` prepares a manual Claude Code or Codex draft without dispatching a task.
 - **Model check.** Briefs sent to Codex and Claude end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply (not added when the brief already asks; never added to handoffs, council members or messages that expect no reply). Each report's second line compares the dispatch, that self-report and the Magpie gateway's record of the turn, matched by session id, time window and client label, and flags any difference. A missing gateway record is reported as such and never blocks the reply. The result is also kept on the task and returned by the status and transcript tools.
 - `model_check` argument on dispatch tools targeting Codex or Claude, and the `AGENT_BATON_MODEL_CHECK=0` environment variable to turn the check off.
 
 ### Changed
+- Claude uses only registered or explicitly selected relay tabs. Handoffs default to a visible session. Upgrade the broker and MCP servers together.
+- Claude startup leaves pending reports queued for an actual prompt or live delivery. Repeated empty Codex claims use the long wait. Immediate follow-ups after Stop wait for the previous exec writer to close.
 - Long task reports and Antigravity updates now point to the original reply for that delivery. Codex recovery checks the matching turn, and long takeover notices identify the current status entry.
 - Project memory identifies bounded previews and omitted topic names. Handoffs resolve the current document against the target project and distinguish missing or unreadable documents from available ones.
 - Codex Desktop Relay now reports Stop hook trust, recovers missing completions from the local rollout, and forwards user-initiated follow-ups to the original sender. It routes nested working directories through the nearest registered local project and backs off repeated idle polls.

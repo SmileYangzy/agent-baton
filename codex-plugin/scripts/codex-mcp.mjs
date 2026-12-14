@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { desktopDraft, desktopDraftTool, VISIBILITY_PARAM } from "../shared/desktop-draft.mjs";
 import {
   BRIDGE_VERSION,
   DEFAULT_MODEL,
@@ -38,6 +39,7 @@ function requireCodexThreadId(args, ctx, toolName) {
 }
 
 const toolDefs = [
+  { ...desktopDraftTool, handler: args => desktopDraft(args) },
   {
     name: "agy_list_projects",
     description: "List Antigravity Desktop projects and their workspace folders so Codex can pick the right project for agy_new_task.",
@@ -263,6 +265,7 @@ const toolDefs = [
         title: { type: "string" },
         model: { type: "string" },
         effort: { type: "string" },
+        visibility: VISIBILITY_PARAM,
         mode: { type: "string", enum: ["auto", "desktop_relay", "background"] },
         relay_session_id: { type: "string" },
         exclude_relay_session_ids: { type: "array", items: { type: "string" } },
@@ -278,7 +281,7 @@ const toolDefs = [
     },
     handler: async (args, ctx) => {
       const { codexThreadId, codexSessionId } = requireCodexThreadId(args, ctx, "claude_new_task");
-      return await callBridge("claude_new_task", {
+      return await callBridge("routed_claude_new_task", {
         originKind: "codex",
         codexThreadId,
         codexSessionId,
@@ -287,6 +290,7 @@ const toolDefs = [
         title: args.title,
         model: args.model,
         effort: args.effort,
+        visibility: args.visibility,
         mode: args.mode || "auto",
         relaySessionId: args.relay_session_id,
         excludeRelaySessionIds: args.exclude_relay_session_ids,
@@ -310,6 +314,7 @@ const toolDefs = [
         summary: { type: "string" },
         model: { type: "string" },
         effort: { type: "string" },
+        visibility: VISIBILITY_PARAM,
         mode: { type: "string", enum: ["auto", "desktop_relay", "background"] },
         relay_session_id: { type: "string" },
         exclude_relay_session_ids: { type: "array", items: { type: "string" } },
@@ -322,7 +327,7 @@ const toolDefs = [
     },
     handler: async (args, ctx) => {
       const { codexThreadId } = requireCodexThreadId(args, ctx, "handoff_to_claude");
-      return await callBridge("handoff_to_claude", {
+      return await callBridge("routed_handoff_to_claude", {
         originKind: "codex",
         codexThreadId,
         cwd: args.cwd || process.cwd(),
@@ -331,6 +336,7 @@ const toolDefs = [
         summary: args.summary,
         model: args.model,
         effort: args.effort,
+        visibility: args.visibility,
         mode: args.mode || "auto",
         relaySessionId: args.relay_session_id,
         excludeRelaySessionIds: args.exclude_relay_session_ids,

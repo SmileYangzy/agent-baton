@@ -34,7 +34,7 @@ Use the `baton` MCP tools to collaborate with Antigravity Desktop as an independ
    - If you are sending an automated follow-up triggered solely by an incoming Antigravity reply (without new user input), set `is_auto_followup: true` so the anti-loop cap applies.
 
 3b. **Sidebar-visible Claude sessions for Antigravity / Codex** (`bridge_relay_tab`):
-   - Antigravity and Codex create Claude sessions in the background unless the user has a dedicated relay tab. To get them as visible sidebar tabs, open a small, otherwise idle Claude tab and call `bridge_relay_tab({ action: "set" })` there (`status` / `clear` to inspect or undo). Never set a working or main-controller tab as the relay tab: each relay request costs that tab a turn.
+   - A live dedicated `bridge_relay_tab` or an explicitly selected relay can request a new sidebar session. Register an otherwise idle tab once with `action: "set"`; no polling is needed. Never use a working or main-controller tab. Handoffs require a visible session by default. Ordinary work may report a background fallback. A proposal is not a created session; wait for binding.
 
 4. **One-click main-controller handoff & in-flight task re-homing**:
    - Update `HANDOFF_NOW.md` (use `HANDOFF.md` only if the former is absent) with current goals, decisions, next steps, and active child session IDs. Before handing off, write this stage's lessons into the shared memory directory and keep submission hard limits and user decisions in `HANDOFF_NOW.md`'s fixed sections — the brief's checklist asks the next controller to verify both.

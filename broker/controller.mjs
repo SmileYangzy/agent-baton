@@ -1,3 +1,4 @@
+import { acknowledge, beginReply, launchPolicy, retargetReply, taskPhase } from "./routing.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -438,34 +439,15 @@ function samePathDir(a, b, platform = process.platform) {
   return sa.length > 0 && sa.length === sb.length && sa.every((seg, i) => seg === sb[i]);
 }
 
-function pickDesktopRelaySession(sessions, { cwd = null, relaySessionId = null, excludeSessionIds = [] } = {}) {
-  const excluded = new Set(
-    (Array.isArray(excludeSessionIds) ? excludeSessionIds : [])
-      .map((x) => String(x || "").trim().toLowerCase())
-      .filter(Boolean),
-  );
-  const desktop = sessions.filter((s) => {
+function pickDesktopRelaySession(sessions, id, excludedIds) {
+  const key = String(id || "").trim().toLowerCase();
+  if (!key) return null;
+  const excluded = new Set(excludedIds.map(x => String(x || "").trim().toLowerCase()).filter(Boolean));
+  return sessions.find(s => {
     if (!isDesktopClaudeSession(s) || !s.messagingSocketPath) return false;
-    const sid = String(s.sessionId || "").toLowerCase();
-    const hid = String(s.hostSessionId || "").toLowerCase();
-    if (excluded.has(sid) || (hid && excluded.has(hid))) return false;
-    return true;
-  });
-  if (relaySessionId) {
-    const q = String(relaySessionId).trim().toLowerCase();
-    return desktop.find((s) =>
-      String(s.sessionId || "").toLowerCase() === q
-      || (s.hostSessionId && String(s.hostSessionId).toLowerCase() === q),
-    ) || null;
-  }
-  if (desktop.length === 0) return null;
-  const score = (s) => {
-    let pts = 0;
-    if (s.status === "idle") pts += 4;
-    if (cwd && samePathDir(s.cwd, cwd)) pts += 2;
-    return pts;
-  };
-  return [...desktop].sort((a, b) => score(b) - score(a) || b.updatedAt - a.updatedAt)[0];
+    const ids = [s.sessionId, s.hostSessionId].filter(Boolean).map(x => x.toLowerCase());
+    return ids.includes(key) && !ids.some(x => excluded.has(x));
+  }) || null;
 }
 
 function servedModelLines(task, served, { requestedModel = null, requestedEffort = null } = {}) {
@@ -557,25 +539,20 @@ function buildDesktopRelayPrompt({ relayId, originAgyConversationId, originCodex
     : `Antigravity 会话 ${originAgyConversationId}`;
   const originDesktop = originCodexThreadId ? "Codex" : "Antigravity";
   const isHandoff = autoNotify === false;
-  const childInstructions = isHandoff
-    ? [
-        `[${originDesktop} → Claude 主控交棒]`,
-        `- 来源: ${originLabel}`,
-        `- 本会话已设置为 \`auto_notify: false\`：你作为新主控直接与用户对话，结束后无需回传给原 ${originDesktop} 会话。`,
-        "",
-        "### 交接任务正文",
-        prompt,
-      ].join("\n")
-    : [
-        `[${originDesktop} 反向派发任务]`,
-        `- 来源: ${originLabel}`,
-        `- 中继绑定ID: ${relayId}`,
-        "",
-        `重要：在开始执行任务前，请先调用一次 MCP 工具 \`agy_bind_reverse_task\`（传入 \`relay_id: "${relayId}"\` 和你当前会话的 \`claude_session_id\`），这样你完成后 Stop hook 会自动把结果发回 ${originDesktop} 桌面端。`,
-        "",
-        "### 任务正文",
-        prompt,
-      ].join("\n");
+  // The launcher may receive only a proposal, not the child's CLI UUID. Include the
+  // binding inside the forwarded text; binding the same child twice is idempotent.
+  const childInstructions = [
+    isHandoff ? `[${originDesktop} → Claude 主控交棒]` : `[${originDesktop} 反向派发任务]`,
+    `- 来源: ${originLabel}`,
+    `- 中继绑定ID: ${relayId}`,
+    `开始前先调用 \`agy_bind_reverse_task({ relay_id: "${relayId}" })\`，由工具识别本会话。绑定失败时先报告，不要重复启动任务。`,
+    isHandoff
+      ? `本会话使用 \`auto_notify: false\`。核对绑定与在途任务过户结果，直接与用户对话，不向原 ${originDesktop} 会话回传。`
+      : `绑定后，Stop hook 会自动把结果发回 ${originDesktop} 桌面端。`,
+    "",
+    isHandoff ? "### 交接任务正文" : "### 任务正文",
+    prompt,
+  ].join("\n");
 
   return [
     isHandoff
@@ -592,7 +569,7 @@ function buildDesktopRelayPrompt({ relayId, originAgyConversationId, originCodex
     isHandoff
       ? `2. 如能拿到新会话的 CLI session UUID，顺手调用一次 \`agy_bind_reverse_task({ relay_id: "${relayId}", claude_session_id: <新会话UUID> })\` 以便把在途子任务过户给新主控（本交棒已设 auto_notify=false，不会回戳旧会话）。`
       : `2. 如果你能拿到新建会话的 CLI session UUID，顺手调用 \`agy_bind_reverse_task({ relay_id: "${relayId}", claude_session_id: <新会话UUID> })\`；否则新会话启动后也会自己绑定。`,
-    "3. 派完直接简短回复“已新建并派发”即可，无需等待结果。",
+    "3. 只报告实际进度。仅有提议卡片时请提示用户确认；没有新会话 ID 不要称已创建，未确认绑定不要重派。",
     "",
     "--- 新会话提示词开始 ---",
     childInstructions,
@@ -670,7 +647,7 @@ export function createBridgeController({
   const sendLocks = new Map();
   let replayChain = Promise.resolve();
   // Codex exec turns launched by THIS Broker instance (their completion promise commits the outcome).
-  const activeExecRuns = new Set();
+  const activeExecRuns = new Map(); // run key -> process completion (null only during launch)
   const codexRolloutCursors = new Map();
   const deferredCodexStops = new Map();
   let codexHookCache = null;
@@ -1009,30 +986,6 @@ export function createBridgeController({
     return { configured: true, session: hit && isDesktopClaudeSession(hit) && hit.messagingSocketPath ? hit : null, relay };
   }
 
-  // Sessions that must never receive a relay request: bridge-tracked workers, origins of active bridge tasks, controllers.
-  function relayExcludedIds() {
-    const snap = store.getSnapshot();
-    const ids = new Set();
-    for (const [key, ct] of Object.entries(snap.claudeTasks || {})) {
-      ids.add(String(ct?.claudeSessionId || key).toLowerCase());
-      if (ct?.hostSessionId) ids.add(String(ct.hostSessionId).toLowerCase());
-    }
-    for (const t of Object.values(snap.tasks || {})) {
-      if (t?.status === "running" || t?.status === "waiting_idle") {
-        if (t?.originClaude?.sessionId) ids.add(String(t.originClaude.sessionId).toLowerCase());
-        if (t?.originClaude?.hostSessionId) ids.add(String(t.originClaude.hostSessionId).toLowerCase());
-      }
-    }
-    for (const xt of Object.values(snap.codexTasks || {})) {
-      if (xt?.awaitingReply && xt?.replyTarget?.kind === "claude") {
-        ids.add(String(xt.replyTarget.sessionId || "").toLowerCase());
-        if (xt.replyTarget.hostSessionId) ids.add(String(xt.replyTarget.hostSessionId).toLowerCase());
-      }
-    }
-    ids.delete("");
-    return ids;
-  }
-
   function pushUnmatchedCodexEvent(tid, kind, payloadObj) {
     const arr = unmatchedCodexEvents.get(tid) || [];
     arr.push({ kind, payload: payloadObj, receivedAt: Date.now() });
@@ -1226,6 +1179,20 @@ export function createBridgeController({
     return Boolean((env.ANTIGRAVITY_AGENTAPI_EXE || "").trim() || (env.ANTIGRAVITY_LS_ADDRESS || "").trim());
   }
 
+  function relayPhase(deliveryId) {
+    const job = store.getCodexRelayJob(deliveryId);
+    if (job?.status === "completed") return job.type === "create_thread" ? "created" : "dispatched";
+    if (!job || job.status === "pending") return "queued";
+    return job.status;
+  }
+
+  function codexPhase(task) {
+    if (task?.status === "relaying" || task?.status === "waiting_for_desktop") {
+      return relayPhase(task.codexSendDeliveryId || task.deliveryId);
+    }
+    return taskPhase(task);
+  }
+
   function isCodexRelayOnline() {
     return codexRelayWaiters.size > 0 || (codexRelayLastSeenAt > 0 && (Date.now() - codexRelayLastSeenAt) < CODEX_RELAY_TTL_MS);
   }
@@ -1301,6 +1268,15 @@ export function createBridgeController({
     }
   }
 
+  // Follow-up jobs share the same thread across turns. Never let an old lease or ACK
+  // change the status of a more recent send, even when the task ID has not changed.
+  function activeRelayTask(draft, job) {
+    if (job.type === "create_thread") return draft.codexTasks[job.taskId];
+    if (job.type !== "send_message") return null;
+    const task = draft.codexTasks[job.targetThreadId];
+    return task?.codexSendDeliveryId === job.deliveryId ? task : null;
+  }
+
   function reconcileStaleRelayJobsInDraft(draft, nowMs = Date.now()) {
     const nowIso = new Date(nowMs).toISOString();
     let changed = false;
@@ -1312,12 +1288,10 @@ export function createBridgeController({
         j.reconcileNeededAt = nowIso;
         j.updatedAt = nowIso;
         changed = true;
-        if (j.type === "create_thread" && j.taskId && draft.codexTasks[j.taskId]?.status === "relaying") {
-          draft.codexTasks[j.taskId].status = "needs_reconcile";
-          draft.codexTasks[j.taskId].updatedAt = nowIso;
-        } else if (j.type === "send_message" && j.targetThreadId && draft.codexTasks[j.targetThreadId]?.status === "relaying") {
-          draft.codexTasks[j.targetThreadId].status = "needs_reconcile";
-          draft.codexTasks[j.targetThreadId].updatedAt = nowIso;
+        const task = activeRelayTask(draft, j);
+        if (task?.status === "relaying") {
+          task.status = "needs_reconcile";
+          task.updatedAt = nowIso;
         }
       }
       // Never blindly re-deliver an expired poll lease either! Move to needs_reconcile so poll ACK can still resolve it without double-delivery.
@@ -1351,9 +1325,10 @@ export function createBridgeController({
         j.dispatchedAtMs = nowMs;
         j.relayThreadId = relayThreadId || null;
         j.updatedAt = nowIso;
-        if (j.type === "create_thread" && j.taskId && draft.codexTasks[j.taskId]) {
-          draft.codexTasks[j.taskId].status = "relaying";
-          draft.codexTasks[j.taskId].updatedAt = nowIso;
+        const task = activeRelayTask(draft, j);
+        if (task && ["waiting_for_desktop", "relaying"].includes(task.status)) {
+          task.status = "relaying";
+          task.updatedAt = nowIso;
         }
         picked.push(structuredClone(j));
       }
@@ -1394,7 +1369,7 @@ export function createBridgeController({
     for (const t of Object.values(draft.tasks || {})) {
       if (!Array.isArray(t.pendingCodexDeliveries) || t.pendingCodexDeliveries.length === 0) continue;
       const before = t.pendingCodexDeliveries.length;
-      t.pendingCodexDeliveries = t.pendingCodexDeliveries.filter((d) => !replyIdsSet.has(d.replyId));
+      acknowledge(t, "pendingCodexDeliveries", d => replyIdsSet.has(d.replyId), nowIso);
       if (t.pendingCodexDeliveries.length < before) {
         removed += before - t.pendingCodexDeliveries.length;
         t.updatedAt = nowIso;
@@ -1403,7 +1378,7 @@ export function createBridgeController({
     for (const ct of Object.values(draft.claudeTasks || {})) {
       if (!Array.isArray(ct.pendingCodexDeliveries) || ct.pendingCodexDeliveries.length === 0) continue;
       const before = ct.pendingCodexDeliveries.length;
-      ct.pendingCodexDeliveries = ct.pendingCodexDeliveries.filter((d) => !replyIdsSet.has(d.replyId));
+      acknowledge(ct, "pendingCodexDeliveries", d => replyIdsSet.has(d.replyId), nowIso);
       if (ct.pendingCodexDeliveries.length < before) {
         removed += before - ct.pendingCodexDeliveries.length;
         ct.updatedAt = nowIso;
@@ -1412,10 +1387,7 @@ export function createBridgeController({
     for (const xt of Object.values(draft.codexTasks || {})) {
       if (!Array.isArray(xt.pendingCodexDeliveries) || xt.pendingCodexDeliveries.length === 0) continue;
       const before = xt.pendingCodexDeliveries.length;
-      if (xt.pendingCodexDeliveries.some((d) => d.replyId === xt.lastReplyId && replyIdsSet.has(d.replyId))) {
-        xt.lastReplyDeliveredAt = nowIso;
-      }
-      xt.pendingCodexDeliveries = xt.pendingCodexDeliveries.filter((d) => !replyIdsSet.has(d.replyId));
+      acknowledge(xt, "pendingCodexDeliveries", d => replyIdsSet.has(d.replyId), nowIso);
       if (xt.pendingCodexDeliveries.length < before) {
         removed += before - xt.pendingCodexDeliveries.length;
         xt.updatedAt = nowIso;
@@ -1449,7 +1421,7 @@ export function createBridgeController({
         await store.mutate((draft) => {
           const t = draft.codexTasks[taskKey];
           if (!t || !Array.isArray(t.pendingReplies)) return;
-          t.pendingReplies = t.pendingReplies.filter((r) => r.replyId !== replyObj.replyId);
+          acknowledge(t, "pendingReplies", r => r.replyId === replyObj.replyId);
           t.updatedAt = new Date().toISOString();
         });
       }
@@ -1490,9 +1462,7 @@ export function createBridgeController({
         const t = draft.codexTasks[taskKey];
         if (!t) return;
         if (delivered && Array.isArray(t.pendingAgyDeliveries)) {
-          t.pendingAgyDeliveries = t.pendingAgyDeliveries.filter(
-            (d) => !(d.replyId === item.replyId && d.targetAgyConversationId === item.targetAgyConversationId),
-          );
+          acknowledge(t, "pendingAgyDeliveries", d => d.replyId === item.replyId && d.targetAgyConversationId === item.targetAgyConversationId);
           t.lastDeliveryError = null;
         } else if (!delivered) {
           t.lastDeliveryError = deliveryError;
@@ -1622,9 +1592,8 @@ export function createBridgeController({
       else delete t.lastModelCheck;
 
       const replyId = shouldDeliver ? crypto.randomUUID() : null;
-      t.lastReplyId = replyId;
+      beginReply(t, replyId);
       t.lastReplySource = stopSource;
-      t.lastReplyDeliveredAt = null;
       t.lastDeliveryError = null;
       if (!shouldDeliver) return { codexThreadId: t.codexThreadId || actualKey, outcome, delivered: false };
       const reportTask = nativeFollowUp ? { ...t, requestedModel: null, reasoningEffort: null } : t;
@@ -1889,7 +1858,7 @@ export function createBridgeController({
         await store.mutate((draft) => {
           const t = draft.tasks[conversationId];
           if (!t || !Array.isArray(t.pendingReplies)) return;
-          t.pendingReplies = t.pendingReplies.filter((r) => !(r.replyId === replyObj.replyId && replyTargetSession(r, t) === sessionId));
+          acknowledge(t, "pendingReplies", r => r.replyId === replyObj.replyId && replyTargetSession(r, t) === sessionId);
           t.updatedAt = new Date().toISOString();
         });
       }
@@ -1935,9 +1904,7 @@ export function createBridgeController({
         const t = draft.tasks[conversationId];
         if (!t) return;
         if (delivered && Array.isArray(t.pendingAgyDeliveries)) {
-          t.pendingAgyDeliveries = t.pendingAgyDeliveries.filter(
-            (d) => !(d.replyId === item.replyId && d.targetAgyConversationId === item.targetAgyConversationId),
-          );
+          acknowledge(t, "pendingAgyDeliveries", d => d.replyId === item.replyId && d.targetAgyConversationId === item.targetAgyConversationId);
           t.lastDeliveryError = null;
         } else if (!delivered) {
           t.lastDeliveryError = deliveryError;
@@ -1967,7 +1934,7 @@ export function createBridgeController({
         await store.mutate((draft) => {
           const t = draft.claudeTasks[claudeSessionId];
           if (!t || !Array.isArray(t.pendingClaudeDeliveries)) return;
-          t.pendingClaudeDeliveries = t.pendingClaudeDeliveries.filter((r) => r.replyId !== replyObj.replyId);
+          acknowledge(t, "pendingClaudeDeliveries", r => r.replyId === replyObj.replyId);
           t.updatedAt = new Date().toISOString();
         });
       }
@@ -2377,6 +2344,7 @@ export function createBridgeController({
       }
 
       const replyId = crypto.randomUUID();
+      beginReply(t, replyId);
       const logPath = reportLogPath(effectiveTp, replyContent);
       const messageText = formatStopMessage(t, {
         bodyOptions: {
@@ -2698,9 +2666,7 @@ export function createBridgeController({
         if (!t) return;
         if (delivered) {
           if (Array.isArray(t.pendingAgyDeliveries)) {
-            t.pendingAgyDeliveries = t.pendingAgyDeliveries.filter(
-              (d) => !(d.replyId === item.replyId && d.originAgyConversationId === item.originAgyConversationId),
-            );
+            acknowledge(t, "pendingAgyDeliveries", d => d.replyId === item.replyId && d.originAgyConversationId === item.originAgyConversationId);
           }
           t.lastDeliveryError = null;
         } else {
@@ -2796,7 +2762,7 @@ export function createBridgeController({
       `- 工作目录: ${relay.cwd || "(未知)"}`,
       "",
       "已把“新建 Claude 会话”的请求发给上面这个标签，但 10 分钟内没有新会话绑定回来（那个标签可能在忙、已休眠，或没有执行）。",
-      "建议改用 mode=\"background\" 重新派发；如果新会话之后自己绑定上了，它的结果仍会照常回报。",
+      `请先调用 \`claude_task_status({ relay_id: "${relay.relayId}" })\`，核对绑定记录及中转标签内的提议。超时不代表未启动，仍可能延迟绑定。请勿自动重派或切换到后台。`,
     ].join("\n");
   }
 
@@ -2904,8 +2870,8 @@ export function createBridgeController({
         report.relaysExpired += 1;
         fireSentinelAsync({
           event: "error",
-          title: `Claude 新会话 10 分钟内未建立：${relay.title || relay.relayId.slice(0, 8)}`,
-          body: `中转标签 ${relay.relaySessionName || relay.relaySessionId || "?"} 没有回报新会话；可改用 background 模式重派。`,
+          title: `Claude 新会话 10 分钟内未确认绑定：${relay.title || relay.relayId.slice(0, 8)}`,
+          body: `中转标签 ${relay.relaySessionName || relay.relaySessionId || "?"} 尚未确认绑定。请先核对原提议和会话状态，不要自动重派。`,
           durationSec: 0,
           idempotencyKey: `bridge-relay-${relay.relayId.slice(0, 12)}`,
         });
@@ -3331,6 +3297,7 @@ export function createBridgeController({
           autoNotify: payload.autoNotify !== false,
           attachmentsCount: attachments.length,
           status: earlyStop?.outcome || "running",
+          phase: taskPhase(store.getTask(conversationId)),
           earlyStop,
           ...(handoffContext ? { handoffAppendix: handoffContext.info } : {}),
         };
@@ -3535,6 +3502,7 @@ export function createBridgeController({
           return {
             conversationId,
             status: latest?.status || "running",
+            phase: latest?.status === "running" ? "dispatched" : taskPhase(latest),
             requestedModel: reservation.requestedModel,
             autoNotify: latest?.autoNotify !== false,
             turnBaselineStepIndex: reservation.baselineStep,
@@ -3565,6 +3533,7 @@ export function createBridgeController({
           projectId: task.projectId,
           projectName: task.projectName,
           status: task.status,
+          phase: taskPhase(task),
           liveRunState,
           liveArchived,
           autoNotify: task.autoNotify !== false,
@@ -4025,7 +3994,7 @@ export function createBridgeController({
           for (const t of Object.values(draft.tasks || {})) {
             if (!Array.isArray(t.pendingReplies) || t.pendingReplies.length === 0) continue;
             const before = t.pendingReplies.length;
-            t.pendingReplies = t.pendingReplies.filter((r) => !(ids.has(r.replyId) && replyTargetSession(r, t) === sessionId));
+            acknowledge(t, "pendingReplies", r => ids.has(r.replyId) && replyTargetSession(r, t) === sessionId, nowIso);
             const removed = before - t.pendingReplies.length;
             if (removed > 0) {
               count += removed;
@@ -4035,7 +4004,7 @@ export function createBridgeController({
           for (const ct of Object.values(draft.claudeTasks || {})) {
             if (!Array.isArray(ct.pendingClaudeDeliveries) || ct.pendingClaudeDeliveries.length === 0) continue;
             const before = ct.pendingClaudeDeliveries.length;
-            ct.pendingClaudeDeliveries = ct.pendingClaudeDeliveries.filter((r) => !(ids.has(r.replyId) && r.targetSessionId === sessionId));
+            acknowledge(ct, "pendingClaudeDeliveries", r => ids.has(r.replyId) && r.targetSessionId === sessionId, nowIso);
             const removed = before - ct.pendingClaudeDeliveries.length;
             if (removed > 0) {
               count += removed;
@@ -4053,7 +4022,7 @@ export function createBridgeController({
           for (const xt of Object.values(draft.codexTasks || {})) {
             if (!Array.isArray(xt.pendingReplies) || xt.pendingReplies.length === 0) continue;
             const before = xt.pendingReplies.length;
-            xt.pendingReplies = xt.pendingReplies.filter((r) => !(ids.has(r.replyId) && r.targetSessionId === sessionId));
+            acknowledge(xt, "pendingReplies", r => ids.has(r.replyId) && r.targetSessionId === sessionId, nowIso);
             const removed = before - xt.pendingReplies.length;
             if (removed > 0) {
               count += removed;
@@ -4361,10 +4330,13 @@ export function createBridgeController({
             delivered: true,
             msgId: delivery.msgId,
             status: "running",
+            phase: "dispatched",
           };
         });
       }
 
+      // New MCP clients use routed_* so older Brokers reject, rather than silently ignore, visibility.
+      case "routed_claude_new_task":
       case "claude_new_task": {
         const originAgyId = String(payload.conversationId || "").trim();
         const originCodexThreadId = String(payload.codexThreadId || "").trim();
@@ -4410,51 +4382,31 @@ export function createBridgeController({
         const autoNotify = payload.autoNotify !== false;
         const allowTrustedAncestorCwd = Boolean(payload.allowTrustedAncestorCwd);
         const excludeRelaySessionIds = Array.isArray(payload.excludeRelaySessionIds) ? payload.excludeRelaySessionIds : [];
-        const requestedMode = String(payload.mode || "auto").trim().toLowerCase();
-        if (!["auto", "desktop_relay", "background"].includes(requestedMode)) {
-          throw new Error(`Unsupported mode '${requestedMode}'. Use 'auto', 'desktop_relay', or 'background'.`);
-        }
-
+        const policy = launchPolicy("claude", payload, { handoff: handoffIntent.handoff });
         const liveSessions = listClaudeSessions();
-        // Relay policy: a relay request lands in someone's tab and costs that tab a turn, so 'auto' only uses the
-        // dedicated relay tab (bridge_relay_tab) or an explicit relay_session_id; otherwise it runs in the background.
+        // A relay spends another conversation's turn. Even required work must never borrow a random tab.
         let relaySelection = "background_requested";
         let relayCandidate = null;
-        if (requestedMode !== "background") {
+        if (policy !== "background") {
           if (payload.relaySessionId) {
-            relayCandidate = pickDesktopRelaySession(liveSessions, { cwd, relaySessionId: payload.relaySessionId, excludeSessionIds: excludeRelaySessionIds });
+            relayCandidate = pickDesktopRelaySession(liveSessions, payload.relaySessionId, excludeRelaySessionIds);
             relaySelection = relayCandidate ? "explicit_relay_session" : "explicit_relay_session_offline";
           } else {
             const dedicated = configuredRelaySession(liveSessions);
             if (dedicated.session) {
-              relayCandidate = pickDesktopRelaySession([dedicated.session], { cwd, excludeSessionIds: excludeRelaySessionIds });
+              relayCandidate = pickDesktopRelaySession([dedicated.session], dedicated.session.sessionId, excludeRelaySessionIds);
               relaySelection = relayCandidate ? "dedicated_relay_tab" : "dedicated_relay_tab_excluded";
-            } else if (requestedMode === "desktop_relay") {
-              const excluded = relayExcludedIds();
-              for (const x of excludeRelaySessionIds) excluded.add(String(x || "").toLowerCase());
-              const eligible = liveSessions.filter((x) => x.status === "idle"
-                && !excluded.has(String(x.sessionId || "").toLowerCase())
-                && !(x.hostSessionId && excluded.has(String(x.hostSessionId).toLowerCase()))
-                && !/主控|controller/i.test(String(x.name || "")));
-              relayCandidate = pickDesktopRelaySession(eligible, { cwd });
-              relaySelection = relayCandidate ? "eligible_idle_tab" : "no_eligible_tab";
             } else {
               relaySelection = dedicated.configured ? "relay_tab_offline" : "no_relay_tab";
             }
           }
         }
-
-        if (requestedMode === "desktop_relay" && !relayCandidate && payload.relaySessionId) {
-          throw new Error(`Requested relay_session_id ${payload.relaySessionId} is not a live Claude Desktop tab with a messaging pipe (or it is excluded). Pick another tab, mark a dedicated relay tab with bridge_relay_tab, or use mode='background'.`);
+        if (policy === "required" && !relayCandidate) {
+          const asleep = !liveSessions.some(isDesktopClaudeSession) && checkClaudeDesktopRunning();
+          const reason = payload.relaySessionId ? "Requested relay_session_id is not a live Claude Desktop tab with a messaging pipe (or it is excluded)."
+            : asleep ? "Claude Desktop Code tabs are hibernated." : "No dedicated Claude Desktop relay is available.";
+          throw new Error(`${reason} No task started. Wake or register a dedicated tab with bridge_relay_tab, specify relay_session_id, or prepare a manual bridge_desktop_draft.`);
         }
-        if (requestedMode === "desktop_relay" && !relayCandidate) {
-          const desktopRunning = liveSessions.some(isDesktopClaudeSession) || Boolean(checkClaudeDesktopRunning());
-          if (desktopRunning && liveSessions.filter(isDesktopClaudeSession).length === 0) {
-            throw new Error("No live Claude Desktop session available for desktop_relay: Claude Desktop is running, but all Code tab workers are currently hibernated (0 live claude.exe sessions). Click any healthy Claude Desktop Code tab once to wake it for desktop_relay, or use mode='background' in a trusted Claude workspace.");
-          }
-          throw new Error("No eligible Claude Desktop tab for desktop_relay (it must be live and idle, and not a bridge worker or main-controller tab). Mark a dedicated relay tab with bridge_relay_tab, pass relay_session_id explicitly, or use mode='background'.");
-        }
-
         const effectiveMode = relayCandidate ? "desktop_relay" : "background";
         const targetReply = isCodexOrigin
           ? { kind: "codex", threadId: originCodexThreadId }
@@ -4519,6 +4471,7 @@ export function createBridgeController({
             title,
             cwd,
             status: "relaying",
+            phase: "awaiting_confirmation",
             ...(handoffContext ? { handoffAppendix: handoffContext.info } : {}),
           };
         }
@@ -4658,6 +4611,7 @@ export function createBridgeController({
 
         return {
           mode: "background",
+          ...(policy === "preferred" ? { fallbackReason: relaySelection } : {}),
           relaySelection,
           visibility: "后台会话不会自动出现在 Claude Desktop 侧栏：在侧栏的导入入口导入这条 CLI 会话即可看到并接着对话；导入后它会换一个新的会话 ID，桥接会自动跟上，回报照常送达。",
           ...(bgBrief?.filePath ? { briefPath: bgBrief.filePath } : {}),
@@ -4671,6 +4625,7 @@ export function createBridgeController({
           cwd: effectiveCwd,
           ...(usedTrustedAncestor ? { requestedCwd: cwd, usedTrustedAncestor: true } : {}),
           status: earlyStop?.outcome || "running",
+          phase: taskPhase(store.getClaudeTask(resolvedSessionId || `bg:${bgJobId}`)),
           earlyStop,
           ...(handoffContext ? { handoffAppendix: handoffContext.info } : {}),
         };
@@ -4809,6 +4764,7 @@ export function createBridgeController({
         return {
           found: true,
           relay,
+          phase: taskPhase(finalTask, relay),
           task: withPublicModelCheck(finalTask),
           liveSession: live ? { pid: live.pid, name: live.name, status: live.status, cwd: live.cwd, entrypoint: live.entrypoint } : null,
         };
@@ -4974,6 +4930,7 @@ export function createBridgeController({
           const modelCheck = modelCheckFor(t, { outcome, replyContent, served: servedClaude, requestedEffort: t.requestedEffort || null });
           if (modelCheck) t.lastModelCheck = modelCheck;
           else delete t.lastModelCheck;
+          beginReply(t, replyId);
           const messageText = formatClaudeReplyForAgy(t, {
             bodyOptions: { env, canDeliver: Boolean(t.replyTarget?.sessionId || t.replyTarget?.conversationId || t.replyTarget?.threadId || t.originAgyConversationId) },
             outcome,
@@ -5176,7 +5133,7 @@ export function createBridgeController({
                 if (Array.isArray(t.pendingAgyDeliveries) && t.pendingAgyDeliveries.length > 0) {
                   for (const item of t.pendingAgyDeliveries) {
                     if (!fromAgyCid || item.targetAgyConversationId === fromAgyCid) {
-                      item.replyId = crypto.randomUUID();
+                      item.replyId = retargetReply(t, item.replyId);
                       item.targetAgyConversationId = targetObj.conversationId;
                       agyFlushForward.push({ conversationId: cid, item: structuredClone(item) });
                     }
@@ -5206,7 +5163,7 @@ export function createBridgeController({
                 if (Array.isArray(t.pendingReplies) && t.pendingReplies.length > 0) {
                   for (const r of t.pendingReplies) {
                     if (!fromClaudeSid || replyTargetSession(r, t) === fromClaudeSid) {
-                      r.replyId = crypto.randomUUID();
+                      r.replyId = retargetReply(t, r.replyId);
                       r.targetSessionId = targetObj.sessionId;
                       r.targetHostSessionId = targetObj.hostSessionId || null;
                       inFlightDeliveries.add(r.replyId);
@@ -5221,7 +5178,7 @@ export function createBridgeController({
                   for (const d of t.pendingAgyDeliveries) {
                     if (!fromAgyCid || d.targetAgyConversationId === fromAgyCid) {
                       const replyObj = {
-                        replyId: crypto.randomUUID(),
+                        replyId: retargetReply(t, d.replyId),
                         kind: "stop",
                         targetSessionId: targetObj.sessionId,
                         targetHostSessionId: targetObj.hostSessionId || null,
@@ -5270,7 +5227,7 @@ export function createBridgeController({
                 if (Array.isArray(ct.pendingAgyDeliveries) && ct.pendingAgyDeliveries.length > 0) {
                   for (const item of ct.pendingAgyDeliveries) {
                     if (!fromAgyCid || item.originAgyConversationId === fromAgyCid) {
-                      item.replyId = crypto.randomUUID();
+                      item.replyId = retargetReply(ct, item.replyId);
                       item.originAgyConversationId = targetObj.conversationId;
                       agyFlushReverse.push({ claudeSessionId: sid, item: structuredClone(item) });
                     }
@@ -5300,7 +5257,7 @@ export function createBridgeController({
                 if (Array.isArray(ct.pendingClaudeDeliveries) && ct.pendingClaudeDeliveries.length > 0) {
                   for (const r of ct.pendingClaudeDeliveries) {
                     if (!fromClaudeSid || r.targetSessionId === fromClaudeSid) {
-                      r.replyId = crypto.randomUUID();
+                      r.replyId = retargetReply(ct, r.replyId);
                       r.targetSessionId = targetObj.sessionId;
                       r.targetHostSessionId = targetObj.hostSessionId || null;
                       inFlightDeliveries.add(r.replyId);
@@ -5314,7 +5271,7 @@ export function createBridgeController({
                   for (const d of ct.pendingAgyDeliveries) {
                     if (!fromAgyCid || d.originAgyConversationId === fromAgyCid) {
                       const replyObj = {
-                        replyId: crypto.randomUUID(),
+                        replyId: retargetReply(ct, d.replyId),
                         kind: "claude_stop",
                         targetSessionId: targetObj.sessionId,
                         targetHostSessionId: targetObj.hostSessionId || null,
@@ -5360,7 +5317,7 @@ export function createBridgeController({
                 if (Array.isArray(xt.pendingAgyDeliveries) && xt.pendingAgyDeliveries.length > 0) {
                   for (const item of xt.pendingAgyDeliveries) {
                     if (!fromAgyCid || item.targetAgyConversationId === fromAgyCid) {
-                      item.replyId = crypto.randomUUID();
+                      item.replyId = retargetReply(xt, item.replyId);
                       item.targetAgyConversationId = targetObj.conversationId;
                       agyFlushCodex.push({ taskKey: tid, item: structuredClone(item) });
                     }
@@ -5390,7 +5347,7 @@ export function createBridgeController({
                 if (Array.isArray(xt.pendingReplies) && xt.pendingReplies.length > 0) {
                   for (const r of xt.pendingReplies) {
                     if (!fromClaudeSid || r.targetSessionId === fromClaudeSid) {
-                      r.replyId = crypto.randomUUID();
+                      r.replyId = retargetReply(xt, r.replyId);
                       r.targetSessionId = targetObj.sessionId;
                       r.targetHostSessionId = targetObj.hostSessionId || null;
                       inFlightDeliveries.add(r.replyId);
@@ -5404,7 +5361,7 @@ export function createBridgeController({
                   for (const d of xt.pendingAgyDeliveries) {
                     if (!fromAgyCid || d.targetAgyConversationId === fromAgyCid) {
                       const replyObj = {
-                        replyId: crypto.randomUUID(),
+                        replyId: retargetReply(xt, d.replyId),
                         kind: "codex_stop",
                         targetSessionId: targetObj.sessionId,
                         targetHostSessionId: targetObj.hostSessionId || null,
@@ -5586,6 +5543,7 @@ export function createBridgeController({
         };
       }
 
+      case "routed_handoff_to_claude":
       case "handoff_to_claude": {
         const originAgyId = String(payload.conversationId || "").trim();
         const originCodexThreadId = String(payload.codexThreadId || "").trim();
@@ -5656,6 +5614,7 @@ export function createBridgeController({
           model: payload.model,
           effort: payload.effort,
           mode: payload.mode || "auto",
+          visibility: payload.visibility,
           relaySessionId: payload.relaySessionId,
           excludeRelaySessionIds: payload.excludeRelaySessionIds,
           allowTrustedAncestorCwd: Boolean(payload.allowTrustedAncestorCwd),
@@ -5995,6 +5954,7 @@ export function createBridgeController({
         });
       }
 
+      case "routed_codex_new_task":
       case "codex_new_task": {
         const prompt = String(payload.prompt || "").trim();
         if (!prompt) throw new Error("prompt is required for codex_new_task");
@@ -6021,20 +5981,9 @@ export function createBridgeController({
             throw new Error(`Unsupported capability '${cap}'. Supported values: ${[...DESKTOP_CAPABILITIES].join(", ")}`);
           }
         }
-        const requestedMode = String(payload.mode || "auto").trim().toLowerCase();
-        if (!["auto", "desktop_relay", "exec"].includes(requestedMode)) {
-          throw new Error(`Unsupported mode '${requestedMode}'. Use 'auto', 'desktop_relay', or 'exec'.`);
-        }
-        const needsDesktop = requires.length > 0;
-        if (requestedMode === "exec" && needsDesktop) {
-          throw new Error(`Requested capabilities [${requires.join(", ")}] require Codex Desktop host access (IAB/Chrome/Computer Use) and cannot run in external 'codex exec'. Use mode='auto' or mode='desktop_relay'.`);
-        }
-
-        // Sidebar-first default: when mode='auto', prefer Codex Desktop Relay whenever Relay is online so threads appear directly in Codex Desktop's sidebar;
-        // if Relay is offline and no desktop capability is required, fall back seamlessly to persistent `codex exec`.
-        const effectiveMode = (requestedMode === "desktop_relay" || needsDesktop || (requestedMode === "auto" && isCodexRelayOnline()))
-          ? "desktop_relay"
-          : "exec";
+        const policy = launchPolicy("codex", payload, { needsDesktop: requires.length > 0 });
+        const effectiveMode = policy === "required" || (policy === "preferred" && isCodexRelayOnline())
+          ? "desktop_relay" : "exec";
         const model = payload.model ? String(payload.model).trim() : null;
         const reasoningEffort = payload.reasoningEffort ? String(payload.reasoningEffort).trim() : null;
         const modelCheckOn = resolveModelCheck(payload.modelCheck, env);
@@ -6122,8 +6071,9 @@ export function createBridgeController({
             }),
             ...(briefWarnings.length ? { briefWarnings } : {}),
             status: relayOnline ? "relaying" : "waiting_for_desktop",
+            phase: relayPhase(deliveryId),
             hint: relayOnline
-              ? "Dispatched to Codex Desktop Relay. The native thread reports back via Stop hook or rollout fallback."
+              ? "Submitted to the Desktop queue. Check codex_task_status using taskId for pickup and the native thread ID."
               : "Codex Desktop Relay is offline. Broker kept the requested Desktop dispatch mode. Open a Codex Desktop chat tab and type $baton-relay to claim this queued task.",
           };
         }
@@ -6152,7 +6102,7 @@ export function createBridgeController({
             outputPath,
             timeoutMs,
           });
-          activeExecRuns.add(execRunKey(taskId, 1));
+          activeExecRuns.set(execRunKey(taskId, 1), execRun.completion);
           discoveredThreadId = await execRun.threadIdPromise;
           taskKey = discoveredThreadId || taskId;
           await store.mutate((draft) => {
@@ -6234,6 +6184,7 @@ export function createBridgeController({
           taskId,
           codexThreadId: discoveredThreadId,
           mode: "exec",
+          ...(policy === "preferred" ? { fallbackReason: "relay_offline" } : {}),
           requires: [],
           title,
           cwd,
@@ -6244,6 +6195,7 @@ export function createBridgeController({
           ...(briefWarnings.length ? { briefWarnings } : {}),
           attachmentsCount: attachments.length,
           status: earlyStop?.outcome || "running",
+          phase: codexPhase(store.getCodexTask(taskKey)),
           earlyStop,
         };
       }
@@ -6287,6 +6239,22 @@ export function createBridgeController({
           const effectiveMode = requestedMode === "auto"
             ? (isDesktopThread ? "desktop_relay" : "exec")
             : requestedMode;
+          // Stop runs inside the old process. A delivered answer is not proof that Codex has
+          // released its exclusive thread writer. Wait inside this thread's lock, before reserving
+          // the next turn, without holding the shared store or replaying a prompt on timeout.
+          if (effectiveMode === "exec" && existing && ["completed", "error", "canceled"].includes(existing.status)) {
+            const writer = activeExecRuns.get(execRunKey(existing.taskId, existing.turnSeq));
+            if (writer) {
+              let timer;
+              try {
+                await Promise.race([writer, new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(new Error("Previous Codex writer is still closing. Follow-up not sent.")), 10_000);
+                })]);
+              } finally {
+                clearTimeout(timer);
+              }
+            }
+          }
           const waitForReply = payload.waitForReply !== false;
           const model = payload.model ? String(payload.model).trim() : (existing?.requestedModel || null);
           const reasoningEffort = payload.reasoningEffort ? String(payload.reasoningEffort).trim() : (existing?.reasoningEffort || null);
@@ -6395,6 +6363,7 @@ export function createBridgeController({
               relayWoken,
               modelCheck: modelCheckOn,
               status: relayOnline ? "relaying" : "waiting_for_desktop",
+              phase: relayPhase(deliveryId),
             };
           }
 
@@ -6409,6 +6378,7 @@ export function createBridgeController({
               mode: "queue",
               turnSeq: reservation.turnSeq,
               queued: true,
+              phase: "queued",
               modelCheck: modelCheckOn,
               status: "running",
             };
@@ -6419,7 +6389,7 @@ export function createBridgeController({
           // Claim the turn for this Broker before its files are on record, then record the turn with all of its file paths
           // at once: a restart at any point reconciles this turn from this turn's files only, and never waits forever.
           const runKey = execRunKey(reservation.taskId, reservation.turnSeq);
-          activeExecRuns.add(runKey);
+          activeExecRuns.set(runKey, null);
           await store.mutate((draft) => {
             const cur = draft.codexTasks[codexThreadId];
             if (cur && cur.turnSeq === reservation.turnSeq) {
@@ -6445,6 +6415,7 @@ export function createBridgeController({
               outputPath,
               timeoutMs,
             });
+            activeExecRuns.set(runKey, execRun.completion);
           } catch (err) {
             activeExecRuns.delete(runKey);
             await rollback();
@@ -6478,6 +6449,7 @@ export function createBridgeController({
           return {
             codexThreadId,
             mode: "exec",
+            phase: "dispatched",
             turnSeq: reservation.turnSeq,
             modelCheck: modelCheckOn,
             status: "running",
@@ -6527,6 +6499,7 @@ export function createBridgeController({
                 requires: t.requires || [],
                 codexProjectPath: t.codexProjectPath || null,
                 status: t.status,
+                phase: codexPhase(t),
                 awaitingReply: Boolean(t.awaitingReply),
                 waitingReason: t.waitingReason || null,
                 turnSeq: t.turnSeq || 1,
@@ -6619,6 +6592,7 @@ export function createBridgeController({
         return {
           found: true,
           codexRelayOnline: isCodexRelayOnline(),
+          phase: codexPhase(task),
           task: withPublicModelCheck(task),
           servedModel,
           rolloutMeta: meta,
@@ -6888,17 +6862,21 @@ export function createBridgeController({
           }
           const nowIso = new Date().toISOString();
 
+          const current = activeRelayTask(draft, job);
           // Explicit operator/relay re-queue ONLY when confirmed not executed on a needs_reconcile job.
           if (!ok && retry && job.status === "needs_reconcile") {
+            if (job.type === "send_message" && current?.status !== "needs_reconcile") {
+              throw new Error("Stale Codex follow-up: this delivery no longer owns the current turn.");
+            }
             job.status = "pending";
             job.consumer = null;
             job.claimedBy = null;
             job.relayThreadId = null;
             job.dispatchedAtMs = null;
             job.updatedAt = nowIso;
-            if (job.type === "create_thread" && job.taskId && draft.codexTasks[job.taskId]) {
-              draft.codexTasks[job.taskId].status = "waiting_for_desktop";
-              draft.codexTasks[job.taskId].updatedAt = nowIso;
+            if (current) {
+              current.status = "waiting_for_desktop";
+              current.updatedAt = nowIso;
             }
             return { type: job.type, ok: false, requeued: true, deliveryId };
           }
@@ -6936,10 +6914,9 @@ export function createBridgeController({
               job.status = "completed";
               job.completedAt = nowIso;
               job.updatedAt = nowIso;
-              const t = draft.codexTasks[job.targetThreadId];
-              if (t && ["relaying", "waiting_for_desktop", "needs_reconcile"].includes(t.status)) {
-                t.status = "running";
-                t.updatedAt = nowIso;
+              if (current && ["relaying", "waiting_for_desktop", "needs_reconcile"].includes(current.status)) {
+                current.status = "running";
+                current.updatedAt = nowIso;
               }
               return { type: job.type, ok: true, deliveryId, codexThreadId: job.targetThreadId };
             }
@@ -6947,7 +6924,8 @@ export function createBridgeController({
             job.error = errorText || "send_message_failed";
             job.completedAt = nowIso;
             job.updatedAt = nowIso;
-            return { type: job.type, ok: false, deliveryId, failTaskKey: job.targetThreadId, error: job.error };
+            return { type: job.type, ok: false, deliveryId, error: job.error,
+              ...(current ? { failTaskKey: job.targetThreadId, expectedTurnSeq: current.turnSeq } : {}) };
           }
 
           // type === "deliver_reply"
@@ -6978,6 +6956,7 @@ export function createBridgeController({
         }
         if (ackOutcome.failTaskKey) {
           await commitCodexTaskOutcome(ackOutcome.failTaskKey, {
+            expectedTurnSeq: ackOutcome.expectedTurnSeq,
             outcome: "error",
             errorText: `Codex Desktop Relay ${ackOutcome.type} failed: ${ackOutcome.error}`,
           });

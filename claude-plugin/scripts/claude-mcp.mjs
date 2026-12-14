@@ -1,3 +1,4 @@
+import { desktopDraft, desktopDraftTool, VISIBILITY_PARAM } from "../shared/desktop-draft.mjs";
 import {
   BRIDGE_VERSION,
   DEFAULT_MODEL,
@@ -91,6 +92,7 @@ if (isDirectRun) {
       "Do NOT poll agy_task_status in a loop: when Antigravity finishes, cancels, or errors, its Stop hook automatically sends a completion message back into this Claude session.",
     ].join(" "),
     tools: [
+      desktopDraftTool,
       {
         name: "agy_list_projects",
         description: "List available Antigravity Desktop projects and their workspace folders, and verify bridge sidecar connectivity.",
@@ -218,7 +220,7 @@ if (isDirectRun) {
       },
       {
         name: "agy_bind_reverse_task",
-        description: "Bind a newly created Claude Desktop session to a pending Antigravity desktop_relay request so Claude's Stop hook automatically sends the final reply back to the originating Antigravity conversation.",
+        description: "Bind a newly created Claude Desktop session to an Antigravity or Codex relay. Call from the new session with relay_id. Handoffs keep auto_notify=false and may transfer active tasks; regular tasks return their result.",
         inputSchema: {
           type: "object",
           properties: {
@@ -573,6 +575,7 @@ if (isDirectRun) {
               items: { type: "string", enum: ["iab", "chrome", "desktop_control", "human_takeover"] },
               description: "Declare desktop host capabilities needed (e.g. ['iab'] for Codex built-in browser or ['desktop_control'] for Computer Use). Any entry routes strictly to Codex Desktop Relay.",
             },
+            visibility: VISIBILITY_PARAM,
             mode: { type: "string", enum: ["auto", "desktop_relay", "exec"], description: "auto (default) | desktop_relay | exec." },
             attachments: { type: "array", items: { type: "string" }, description: "Optional local file/image paths (images passed via -i to exec)." },
             timeout_sec: { type: "integer", description: "Timeout in seconds (default 1800, max 3600)." },
@@ -666,6 +669,7 @@ if (isDirectRun) {
       },
     ],
     handlers: {
+      bridge_desktop_draft: args => desktopDraft(args),
       async agy_list_projects() {
         return await callBridge("ping", {});
       },
@@ -905,7 +909,7 @@ if (isDirectRun) {
         if (!caller?.sessionId) {
           throw new Error("Could not determine calling Claude session ID. Pass claude_session_id explicitly.");
         }
-        return await callBridge("codex_new_task", {
+        return await callBridge("routed_codex_new_task", {
           originKind: "claude",
           claudeSessionId: caller.sessionId,
           prompt: args.prompt,
@@ -916,6 +920,7 @@ if (isDirectRun) {
           serviceTier: args.service_tier,
           sandbox: args.sandbox,
           requires: Array.isArray(args.requires) ? args.requires : undefined,
+          visibility: args.visibility,
           mode: args.mode || "auto",
           attachments: Array.isArray(args.attachments) ? args.attachments : undefined,
           timeoutSec: args.timeout_sec,

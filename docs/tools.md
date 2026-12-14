@@ -2,6 +2,28 @@
 
 Every MCP tool Agent Baton adds to each app. Assistants pick these up from the bundled skills, so you rarely need the names; they help when you want to ask for something specific. Parameters are documented in each tool's schema, which the assistant sees.
 
+## Desktop routing and drafts
+
+On `claude_new_task`, `codex_new_task` and `handoff_to_claude`, use `visibility` with `mode` omitted or `auto`. The controller chooses `required` for visible work, `preferred` to allow a reported fallback, or `background` for non-interactive work. Ordinary calls without a policy keep desktop-first `auto`. A recognized Claude handoff defaults to `required`; choose background explicitly for a headless handoff. Codex `requires` always implies desktop. Conflicting instructions are rejected. `mode` in the result is the actual transport. The existing Claude background `visibility` **result** is human-readable import guidance, not the request enum.
+
+For the same task, use `claude_send_message`, `codex_send_message` or `agy_send_message` with its existing ID. Never infer identity from a title. A Claude relay must be registered or explicitly identified by `relay_session_id`. `required` fails before launch if none is available. Codex queues until a relay can claim the job. Do not resend an unconfirmed request.
+
+`phase` supplements the existing `status`. Query `claude_task_status` with `relay_id` until binding, `codex_task_status` with `task_id` until creation, or `agy_task_status` with `conversation_id`.
+
+| Phase | Evidence |
+|---|---|
+| `queued` | Waiting for pickup. A recent heartbeat is not a claim. |
+| `dispatched` | Relay claimed the job, or a follow-up was sent. |
+| `awaiting_confirmation` | Claude received a launch request but no child has bound yet. |
+| `created` | A session or execution exists. It may still be running. |
+| `completed` | The task ended; no delivery receipt for this turn is recorded. |
+| `returned` | The destination transport accepted this turn’s reply, or a pending reply was acknowledged. Not a read receipt. |
+| `expired` | The Claude launch did not bind before the relay timeout. Check for a late start before retrying. |
+
+Other states such as `error`, `waiting_for_user`, and `needs_reconcile` are preserved. Existing ledger entries without matching evidence are not upgraded to `returned`.
+
+**`bridge_desktop_draft`** (all three apps): `{ "target": "codex", "prompt": "Check the test failures", "open": false }`. Target `claude` uses Claude Code. Optional `cwd` must be an existing absolute local folder. The encoded link is limited to 2,048 characters and is not truncated. The default returns `url`; `open: true` requests Windows activation and omits the URL from the result. `phase: "draft"` and `submitted: false` do not guarantee the app displayed the draft. Verify the folder and text. No provider task, agent CLI, relay binding, auto-send, or automatic reply is created. Do not put secrets in URLs. Upgrade the broker and all MCP clients together; old brokers reject the new routed actions instead of ignoring visibility.
+
 ## In Claude Desktop (`claude-plugin`)
 
 ### Antigravity

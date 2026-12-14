@@ -11,6 +11,14 @@ description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in b
 
 ## 1. 按能力自动路由（`codex_new_task`）
 
+有对应的任务线程时，先用 `codex_send_message` 追问原 ID，不按标题猜测。新任务由主控选 `visibility`，不同时指定非 `auto` 的 `mode`：
+
+- `required`：重要开发、长期任务或需要人工接管。没有中转时排队，不能改发后台。
+- `preferred`：希望出现在侧边栏，但也可以后台执行。返回 `fallbackReason` 时向用户说明实际路径。
+- `background`：查日志、一次性核对、批量整理等无需交互的任务，即使中转在线也不占侧边栏。
+
+`queued` 只是入队，`dispatched` 不等于已建线程。用 `codex_task_status({ task_id })` 查 `phase`。`completed` 表示执行结束，`returned` 表示回报已送达目标通道。只需要手动起草时才用 `bridge_desktop_draft({ target: "codex", prompt, cwd })`。不要在链接中放入密钥；用户明确要求打开时才传 `open: true`。需用户发送，无回传绑定；不要为已排队或已发出的任务再开草稿。
+
 - **需要 Codex 桌面端独有能力**（内置浏览器 `IAB`、本机 `Chrome`、桌面 `Computer Use` 或中途需要人工接管登录/验证码）：
   - 必须显式传 `requires`，例如：
     ```json
@@ -26,7 +34,7 @@ description: Dispatch tasks from Claude Desktop to Codex Desktop (for built-in b
   - 若 Codex 执行中调用了 `bridge_mark_waiting_for_user`（需要人工登录/2FA/验证码），本会话会收到暂停提示，等用户处理完后 Codex 会继续执行并在最终结束时自动回传结果。
 
 - **纯代码 / 文本 / 持久化线程任务**（无需内置浏览器）：
-  - 直接调用 `codex_new_task({ prompt, cwd, model: "gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`。默认优先使用在线的 Relay，否则用持久化 `codex exec --json`；两种方式均创建可追问、自动回报的 Codex 线程。
+  - 调用 `codex_new_task({ prompt, cwd, visibility, model: "gpt-6.2-sol", reasoning_effort: "xhigh", claude_session_id: "${CLAUDE_SESSION_ID}" })`。后台 `codex exec` 线程也支持追问。
   - `model` 写你的 Codex 能用的模型名；经网关转发、需要供应商前缀时写成 `<provider>/gpt-6.2-sol` 的形式。不传 `model` 时用 `~/.codex/config.toml` 里的默认模型。
   - 速度档默认是标准档（`service_tier: "default"`），即使用户在 VS Code / 桌面端 Codex 里开了 Fast 也不会跟着走；只有用户明确要 Fast 时才传 `service_tier: "priority"`。档位只对 exec 生效，desktop_relay 与 queue 由 Codex 桌面端自己的设置决定。
 

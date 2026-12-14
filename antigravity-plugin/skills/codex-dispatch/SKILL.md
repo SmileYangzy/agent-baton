@@ -9,8 +9,16 @@ description: Dispatch tasks from Antigravity Desktop to Codex Desktop (built-in 
 
 ## 1. 按能力派发到 Codex（`codex_new_task`）
 
+有对应的任务线程时，先用 `codex_send_message` 追问原 ID，不按标题猜测。新任务由主控选 `visibility`，不同时指定非 `auto` 的 `mode`：
+
+- `required`：重要开发、长期任务或需要人工接管。没有中转时排队，不能改发后台。
+- `preferred`：希望出现在侧边栏，但也可以后台执行。返回 `fallbackReason` 时向用户说明实际路径。
+- `background`：查日志、一次性核对、批量整理等无需交互的任务，即使中转在线也不占侧边栏。
+
+`queued` 只是入队，`dispatched` 不等于已建线程。用 `codex_task_status({ task_id })` 查 `phase`。`completed` 表示执行结束，`returned` 表示回报已送达目标通道。只需要手动起草时才用 `bridge_desktop_draft({ target: "codex", prompt, cwd })`。不要在链接中放入密钥；用户明确要求打开时才传 `open: true`。需用户发送，无回传绑定；不要为已排队或已发出的任务再开草稿。
+
 - **内置浏览器 / Computer Use / 人工接管**：传 `requires: ["iab"]` / `["chrome"]` / `["desktop_control"]` / `["human_takeover"]` 或 `mode: "desktop_relay"`，Broker 通过 Codex 桌面端 Relay 派单；Relay 离线时留在队列。这里说的是 Broker 的派发模式，不限制线程内的 `exec` 或 shell 工具。
-- **持久化代码/研究线程**：省略 `requires`，`mode: "auto"` 优先使用在线的 Relay，否则用持久化 `codex exec --json`，完成后自动回传到本 Antigravity 对话。
+- **持久化代码/研究线程**：用 `codex_new_task({ conversation_id, prompt, cwd, visibility })`。后台 `codex exec` 线程也支持追问。
 - **任务书**：`requires` 只声明最低所需能力，不是工具白名单。不要另加 shell、脚本、Edge 或其他浏览器禁令；如果需要用户已有的登录态，可让 Codex 使用用户的 Edge。批量任务记录失败项并继续处理其他项，不写“首个失败就停”。`cwd` 填实际工作目录，Relay 会匹配最近的上级 Codex 项目。收到 `briefWarnings` 时按原句检查是否误限工具；收到 Stop hook 信任提醒时，请用户在 Codex 中信任该 hook。
 
 ## 2. 追问与读线程历史

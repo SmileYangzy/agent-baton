@@ -11,7 +11,10 @@ description: Dispatch tasks from Codex to Claude Desktop (Opus/Sonnet) or Antigr
 
 - **派给 Claude**：
   - 查看在线会话：`claude_list_sessions()`
-  - 新建会话：`claude_new_task({ prompt, cwd, title, model, mode: "auto", attachments })`（`auto` 优先在已打开的 Claude 桌面端新建原生标签，无桌面端时回落 `claude --bg`）
+  - 同一任务优先用原会话 ID 追问，不按标题猜测。
+  - 新任务用 `claude_new_task({ prompt, cwd, title, model, visibility, attachments })`。重要任务选 `required`，普通任务选 `preferred`，无需交互的杂活选 `background`。主控交接默认要求侧边栏。收到 `fallbackReason` 时说明实际路径。
+  - 只使用专用或明确指定的 `relay_session_id`，不要借用无关的空闲对话。`claude_task_status({ relay_id })` 的 `awaiting_confirmation` 不代表已创建；`completed` 不代表已回传，`returned` 才是送达回执。
+  - 仅手动起草时用 `bridge_desktop_draft({ target: "claude", prompt, cwd })`，用户明确要求打开时才传 `open: true`。不放敏感信息；用户自行确认并发送，不自动绑定。已发或待确认的任务不可重复起草。
   - 给已有会话追问：`claude_send_message({ claude_session_id, prompt, attachments })`
   - 查记录：`claude_read_session({ claude_session_id, tail_turns })`
 - **派给 Antigravity (Neon)**：

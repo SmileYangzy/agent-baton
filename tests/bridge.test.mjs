@@ -79,6 +79,74 @@ function testPipePath() {
     : path.join(os.tmpdir(), `agent-baton-test-${id}.sock`);
 }
 
+test("Routing: Claude never borrows an idle tab and never silently downgrades required work", async (t) => {
+  const dir = tempDir("baton-route-");
+  const sid = crypto.randomUUID(), relay = crypto.randomUUID(), origin = crypto.randomUUID();
+  const live = [{ sessionId: relay, hostSessionId: `local_${relay}`, status: "idle", entrypoint: "claude-desktop", messagingSocketPath: "mock" }];
+  let sends = 0, starts = 0;
+  const ctrl = createBridgeController({ env: { HOME: dir, USERPROFILE: dir, AGENT_BATON_STATE_DIR: dir },
+    listClaudeSessions: () => live, findClaudeSession: id => live.find(s => s.sessionId === id),
+    checkClaudeDesktopRunning: () => true, inspectClaudeTrust: () => ({ trusted: true }),
+    deliverToClaude: async () => { sends++; return { delivered: true }; },
+    spawnClaudeBg: async () => { starts++; live.push({ sessionId: sid, entrypoint: "cli" }); return { code: 0, stdout: `backgrounded · ${sid.slice(0,8)}` }; },
+    lookupServedUsage: () => ({ available: false }), maintenanceIntervalMs: 0, sendSentinel: async () => {}, log: () => {} });
+  t.after(() => { ctrl.stopMaintenance(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const call = (action, args) => ctrl.handleAction(action, args);
+  const send = (visibility, extra) => call("claude_new_task", { codexThreadId: origin, prompt: "fixture", cwd: dir, visibility, ...extra });
+  await assert.rejects(send("required"), /dedicated/i);
+  await assert.rejects(send(undefined, { mode: "desktop_relay" }), /dedicated/i);
+  await assert.rejects(send("required", { mode: "background" }), /conflict/i);
+  await assert.rejects(send("invalid"), /visibility/);
+  await assert.rejects(call("handoff_to_claude", { conversationId: crypto.randomUUID(), cwd: dir, summary: "handoff" }), /dedicated/i);
+  assert.deepEqual([starts, sends], [0, 0]);
+  const fallback = await send("preferred");
+  assert.equal(fallback.fallbackReason, "no_relay_tab");
+  assert.equal(fallback.phase, "created");
+  await call("relay_config", { action: "set", sessionId: relay });
+  const shown = await send("required");
+  assert.equal(shown.phase, "awaiting_confirmation");
+  const status = async () => (await call("claude_task_status", { relayId: shown.relayId })).phase;
+  assert.equal(await status(), "awaiting_confirmation");
+  const child = crypto.randomUUID();
+  await call("bind_reverse_task", { relayId: shown.relayId, claudeSessionId: child });
+  assert.equal(await status(), "created");
+  await call("claude_stop_event", { session_id: child, hook_event_name: "Stop", last_assistant_message: "done" });
+  assert.equal(await status(), "completed");
+  const replies = (await call("codex_peek_pending", { codexThreadId: origin })).replies;
+  assert.equal(replies.length, 1);
+  await call("codex_ack_pending", { codexThreadId: origin, replyIds: [replies[0].replyId] });
+  assert.equal(await status(), "returned");
+  assert.equal((await send("background")).mode, "background");
+  assert.deepEqual([starts, sends], [2, 1]);
+});
+
+test("Routing: draft is opt-in, local, encoded, bounded, and never an automatic dispatch", async (t) => {
+  const { desktopDraft } = await import("../shared/desktop-draft.mjs");
+  const cwd = tempDir("baton link + 中文");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const prompt = "中文 + % & # ? \nsecond line 🧪";
+  const launches = [];
+  const draft = args => desktopDraft({ prompt, cwd, target: "claude", ...args }, async url => launches.push(url));
+  const preview = await draft({});
+  assert.equal(preview.openRequested, false);
+  assert.equal(launches.length, 0);
+  assert.ok(preview.url.startsWith("claude://code/new?"));
+  assert.equal(new URL(preview.url).searchParams.get("folder"), cwd);
+  assert.equal(new URL(preview.url).searchParams.get("q"), prompt);
+  const opened = await draft({ target: "codex", open: true });
+  assert.equal(opened.submitted, false);
+  assert.equal(opened.openRequested, true);
+  assert.equal(launches.length, 1);
+  assert.ok(launches[0].startsWith("codex://threads/new?"));
+  assert.equal(new URL(launches[0]).searchParams.get("path"), cwd);
+  assert.equal(new URL(launches[0]).searchParams.get("prompt"), prompt);
+  for (const bad of [{ target: "file" }, { open: "true" }, { cwd: "relative" }, { cwd: "//server/share" },
+    { cwd: path.join(cwd, "missing") }, { prompt: " " }, { prompt: "x\0y" }, { prompt: "中".repeat(3000) }]) {
+    await assert.rejects(draft(bad));
+  }
+  assert.equal(launches.length, 1);
+});
+
 test("matchAntigravityProject uses complete Windows path segments and never falls through on explicit miss", () => {
   const projects = [
     { id: "p-res", name: "Research", folders: ["E:\\Research"] },
@@ -2428,6 +2496,8 @@ test("project memory and formal handoff provide full-file paths through all thre
   const claudeLaunches = [];
   const ctrl = createBridgeController({
     env: testEnv,
+    checkCodexStopHook: () => ({ trustStatus: "trusted" }),
+    launchCodexExec: () => { throw new Error("this fixture must never send a desktop task to exec"); },
     store: new TaskStore(path.join(dir, "tasks.json")),
     runAgentApi: async (args) => {
       agyPrompts.push(args.at(-1));
@@ -2445,7 +2515,14 @@ test("project memory and formal handoff provide full-file paths through all thre
     maintenanceIntervalMs: 0,
     log: () => {},
   });
-  const server = await startBridgeServer({ pipePath: brokerPipe, controller: ctrl, log: () => {} });
+  // New clients must use a distinct action. An old broker must not interpret a strict call as legacy auto.
+  const actions = [];
+  const server = await startBridgeServer({ pipePath: brokerPipe, log: () => {}, controller: {
+    handleAction: (action, args, meta) => {
+      actions.push({ action, visibility: args.visibility });
+      return ctrl.handleAction(action, args, meta);
+    },
+  } });
   const clients = [];
   t.after(async () => {
     await Promise.all(clients.map((child) => new Promise((resolve) => {
@@ -2494,6 +2571,28 @@ test("project memory and formal handoff provide full-file paths through all thre
         return JSON.parse(reply.result.content[0].text);
       };
       await rpc("initialize", { protocolVersion: "2025-03-26", clientInfo: { name: "fixture", version: "1" }, capabilities: {} });
+      const tools = (await rpc("tools/list", {})).result.tools;
+      for (const tool of tools.filter(x => ["claude_new_task", "handoff_to_claude", "codex_new_task"].includes(x.name))) {
+        assert.deepEqual(tool.inputSchema.properties.visibility.enum, ["required", "preferred", "background"]);
+      }
+      const draft = await call("bridge_desktop_draft", { target: app === "claude" ? "codex" : "claude", prompt: "中文 & + #?" });
+      assert.equal(draft.phase, "draft");
+      assert.equal(draft.submitted, false);
+      assert.equal(new URL(draft.url).searchParams.get(app === "claude" ? "prompt" : "q"), "中文 & + #?");
+      const source = app === "claude" ? { claude_session_id: claudeSessionId } : app === "antigravity" ? { conversation_id: agyId } : {};
+      if (app !== "codex") {
+        const queued = await call("codex_new_task", { ...source, prompt: "fixture", cwd: project, visibility: "required" });
+        assert.equal(queued.phase, "queued");
+        assert.deepEqual(actions.at(-1), { action: "routed_codex_new_task", visibility: "required" });
+      }
+      if (app !== "claude") {
+        const refused = await rpc("tools/call", { name: "claude_new_task", arguments: {
+          ...source, cwd: project, prompt: "fixture", visibility: "required",
+        }, _meta: meta });
+        assert.equal(refused.result.isError, true);
+        assert.match(refused.result.content[0].text, /dedicated/i);
+        assert.deepEqual(actions.at(-1), { action: "routed_claude_new_task", visibility: "required" });
+      }
       const cap = app === "claude" ? 6000 : 24000;
       const mem = await call("read_project_memory", { cwd: project, ...(app === "claude" ? {} : { max_chars_per_file: cap }) });
       assert.equal(mem.claudeMemoryRoot, parent);
@@ -2795,6 +2894,7 @@ test("handoff_to_claude (autoNotify=false), Desktop hibernation diagnostics, exc
         conversationId: agyMainCid,
         cwd: subProj,
         handoffFile: path.join(subProj, "HANDOFF_NOW.md"),
+        mode: "background",
         summary: "Hand back to Opus",
       }),
       /Trusted parent workspace found.*MEMORY\.md/i,
@@ -2818,6 +2918,7 @@ test("handoff_to_claude (autoNotify=false), Desktop hibernation diagnostics, exc
       cwd: subProj,
       title: "P1 主控交接（Opus 5.5）",
       handoffFile: path.join(subProj, "HANDOFF_NOW.md"),
+      mode: "background",
       summary: "Execute A/B/C/D.",
       model: "provider/claude-opus-5-5",
       effort: "max",
@@ -2870,6 +2971,7 @@ test("handoff_to_claude (autoNotify=false), Desktop hibernation diagnostics, exc
       conversationId: agyMainCid,
       cwd: workspaceRoot,
       mode: "desktop_relay",
+      relaySessionId: relayTabHealthy,
       title: "P1 新主控（Opus 5.5 max）",
       model: "provider/claude-opus-5-5",
       effort: "max",
@@ -2883,6 +2985,25 @@ test("handoff_to_claude (autoNotify=false), Desktop hibernation diagnostics, exc
     assert.equal(relayDeliveries[0].sid, relayTabHealthy);
     assert.match(relayDeliveries[0].text, /主控交棒/);
     assert.match(relayDeliveries[0].text, /auto_notify=false/);
+    // A proposal-only relay does not know the child UUID. Only the text inside the markers reaches it.
+    const childText = relayDeliveries[0].text.split("--- 新会话提示词开始 ---")[1].split("--- 新会话提示词结束 ---")[0];
+    assert.ok(childText.includes(`agy_bind_reverse_task({ relay_id: "${handedRelay.relayId}" })`));
+    assert.doesNotMatch(relayDeliveries[0].text, /直接简短回复“已新建并派发”/);
+    const child = crypto.randomUUID();
+    const worker = crypto.randomUUID();
+    await ctrl.store.mutate(draft => {
+      draft.tasks[worker] = { conversationId: worker, status: "running", replyTarget: { kind: "agy", conversationId: agyMainCid } };
+    });
+    const bind = () => ctrl.handleAction("bind_reverse_task", { relayId: handedRelay.relayId, claudeSessionId: child });
+    const bound = await bind();
+    assert.equal(bound.autoNotify, false);
+    assert.equal(bound.rebindResult.reboundForward.length, 1);
+    assert.equal(ctrl.store.getTask(worker).replyTarget.sessionId, child);
+    assert.equal((await bind()).alreadyBound, true);
+    assert.equal((await ctrl.handleAction("claude_task_status", { relayId: handedRelay.relayId })).phase, "created");
+    const finished = await ctrl.handleAction("claude_stop_event", { session_id: child, hook_event_name: "Stop", last_assistant_message: "ready" });
+    assert.equal(finished.reason, "handoff_auto_notify_disabled");
+    assert.equal(agySent.length, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -3691,9 +3812,11 @@ test("maintenance: undeliverable after 48h, claim into this tab, relay expiry wi
     const noRelay = await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "bg please", cwd: "E:\\Research" });
     assert.equal(noRelay.mode, "background");
     assert.equal(noRelay.relaySelection, "no_relay_tab");
-    const explicitRelay = await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "relay please", cwd: "E:\\Research", mode: "desktop_relay" });
-    assert.equal(explicitRelay.relaySelection, "eligible_idle_tab");
-    assert.ok([RELAY, SCRATCH].includes(explicitRelay.relaySessionId), "never the controller or busy tab");
+    const newTab = { conversationId: agyOrigin, prompt: "relay please", cwd: dir, mode: "desktop_relay" };
+    await assert.rejects(ctrl.handleAction("claude_new_task", newTab), /dedicated/i);
+    const explicitRelay = await ctrl.handleAction("claude_new_task", { ...newTab, relaySessionId: RELAY });
+    assert.equal(explicitRelay.relaySelection, "explicit_relay_session");
+    assert.equal(explicitRelay.relaySessionId, RELAY);
     await ctrl.handleAction("relay_config", { action: "set", sessionId: RELAY });
     const viaRelay = await ctrl.handleAction("claude_new_task", { conversationId: agyOrigin, prompt: "visible please", cwd: "E:\\Research" });
     assert.equal(viaRelay.mode, "desktop_relay");
@@ -3706,10 +3829,22 @@ test("maintenance: undeliverable after 48h, claim into this tab, relay expiry wi
     const tick2 = await ctrl.runMaintenanceTick();
     assert.equal(tick2.relaysExpired, 2);
     assert.equal(tick2.relayNoticesSent, 2);
+    assert.equal((await ctrl.handleAction("claude_task_status", { relayId: viaRelay.relayId })).phase, "expired");
     assert.ok(agySent.some((m) => m.cid === agyOrigin && /中转超时/.test(m.text)));
+    const expiryNotices = agySent.filter(m => m.text.includes("中转超时"));
+    const expiryAlerts = sentinels.filter(m => m.idempotencyKey?.startsWith("bridge-relay-"));
+    assert.equal(expiryAlerts.length, 2);
+    for (const text of [...expiryNotices.map(m => m.text), ...expiryAlerts.map(m => m.body)]) {
+      assert.doesNotMatch(text, /background/);
+      assert.match(text, /核实|核对/);
+    }
+    assert.ok(expiryNotices.every(m => m.text.includes("claude_task_status") && m.text.includes("relay_id")));
+    assert.equal(bgPrompts.length, 1, "a timed-out relay never starts a second task");
     const late = await ctrl.handleAction("bind_reverse_task", { relayId: viaRelay.relayId, claudeSessionId: CHILD });
     assert.equal(late.bound, true);
     assert.equal(late.lateBind, true);
+    assert.equal((await ctrl.handleAction("claude_task_status", { relayId: viaRelay.relayId })).phase, "created");
+    assert.equal((await ctrl.runMaintenanceTick()).relayNoticesSent, 0);
 
     // 4. Over-long briefs go to a file and the command line carries a short pointer.
     await ctrl.handleAction("relay_config", { action: "clear" });

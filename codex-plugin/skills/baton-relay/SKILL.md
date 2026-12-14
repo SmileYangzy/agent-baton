@@ -34,3 +34,4 @@ description: Run a dedicated Codex Desktop Relay tab that receives desktop-capab
 - **`type === "send_message"` / `type === "deliver_reply"`**：
   1. 调用 `codex_app.send_message_to_thread` 发送给 `job.targetThreadId`。
   2. 立即调用 `bridge_ack_relay({ delivery_id: job.deliveryId, ok: true })`（失败则 `ok: false, error`）。
+  3. 若为 `needs_reconcile`，先核实该轮消息是否已发送。已发送则补确认；仅确认未发送且仍是同一轮时才传 `ok: false, retry: true`，不重新创建任务。
