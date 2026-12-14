@@ -1,6 +1,6 @@
 {
   "name": "agent-baton",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Let Claude Desktop, Antigravity and Codex hand tasks to each other and deliver the answers back automatically.",
   "private": true,
   "type": "module",

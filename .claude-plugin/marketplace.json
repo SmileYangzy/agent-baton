@@ -8,7 +8,7 @@
       "name": "agent-baton",
       "description": "Agent Baton: hand tasks between Claude Desktop, Antigravity and Codex, with answers delivered back automatically.",
       "source": "./claude-plugin",
-      "version": "1.0.0"
+      "version": "1.1.0"
     }
   ]
 }

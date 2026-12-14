@@ -38,6 +38,6 @@ body:
     attributes:
       label: Versions
       description: Agent Baton, Windows, Node.js, Claude Code, Codex, Antigravity
-      placeholder: "Agent Baton 1.0.0, Windows 11 24H2, Node 24.16, Claude Code 2.1.335, Codex 26.1201, Antigravity …"
+      placeholder: "Agent Baton 1.1.0, Windows 11 24H2, Node 24.16, Claude Code 2.1.335, Codex 26.1201, Antigravity …"
     validations:
       required: true

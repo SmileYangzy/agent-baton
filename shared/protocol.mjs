@@ -13,9 +13,9 @@ import {
   sanitizeChildEnv,
 } from "./runtime-env.mjs";
 
-export const BRIDGE_VERSION = "1.0.0";
+export const BRIDGE_VERSION = "1.1.0";
 // Build tag reported by ping so a deployment can be verified without bumping the plugin package version.
-export const BRIDGE_BUILD = "1.0.0";
+export const BRIDGE_BUILD = "1.1.0";
 export const DEFAULT_MODEL = "gemini-4-neon-xhigh";
 export const MAX_IPC_BYTES = 4 * 1024 * 1024;
 export const MAX_REPLY_CHARS = 6000;

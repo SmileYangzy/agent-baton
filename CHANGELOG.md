@@ -4,6 +4,8 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-14
+
 ### Added
 - Per-task `visibility`, explicit fallback reasons and receipt-aware `phase` on status queries. `bridge_desktop_draft` prepares a manual Claude Code or Codex draft without dispatching a task.
 - **Model check.** Briefs sent to Codex and Claude end with a sentence asking the receiver to state the model and reasoning effort it is actually running in the first sentence of its reply (not added when the brief already asks; never added to handoffs, council members or messages that expect no reply). Each report's second line compares the dispatch, that self-report and the Magpie gateway's record of the turn, matched by session id, time window and client label, and flags any difference. A missing gateway record is reported as such and never blocks the reply. The result is also kept on the task and returned by the status and transcript tools.
@@ -19,6 +21,11 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 - Native Antigravity replies use Antigravity metadata to warn when the actual model differs from the request, without asking for a self-report or looking up the gateway.
 - **Review council models are configurable.** The default council line-up and Codex members without a model now read `AGENT_BATON_COUNCIL_CLAUDE_MODEL`, `AGENT_BATON_COUNCIL_CODEX_MODEL` and `AGENT_BATON_DEFAULT_CODEX_MODEL`. Without them they use the bare model ids `claude-opus-5-5`, `gpt-6.3-astra` and `gpt-6.2-sol` instead of gateway-specific route names. Set the variables if your gateway needs its own names; see [docs/configuration.md](docs/configuration.md#review-council-models).
 - Tool descriptions, skills and tests use neutral model examples.
+
+### Fixed
+- Hook scripts preserve UTF-8 characters split across input chunks.
+- A late Codex Relay acknowledgment or retry can no longer change the state of a newer turn. Claude handoff proposals include the binding instructions for the new session.
+- The installer preserves the process execution policy when relaunching, and the uninstaller works with Windows PowerShell 5.1.
 
 ## [1.0.0] - 2026-12-09
 
@@ -45,5 +52,6 @@ First public release.
 - **A standalone broker.** It runs on a per-user named pipe, starts through WMI and gives every child process a clean environment. A maintenance pass runs every minute.
 - **Installer, uninstaller and tests.** 42 tests, run in CI on Windows with Node 20, 22 and 24.
 
-[Unreleased]: https://github.com/SmileYangzy/agent-baton/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/SmileYangzy/agent-baton/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/SmileYangzy/agent-baton/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/SmileYangzy/agent-baton/releases/tag/v1.0.0
