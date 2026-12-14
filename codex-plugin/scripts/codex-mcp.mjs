@@ -566,7 +566,7 @@ const toolDefs = [
     inputSchema: {
       type: "object",
       properties: {
-        wait_sec: { type: "integer", minimum: 0, maximum: 240, description: "Optional. Use 0–10 seconds for a single claim. Broker sets all continuous waits to 240 seconds and returns as soon as work arrives." },
+        wait_sec: { type: "integer", minimum: 0, maximum: 240, description: "Omit for standby (240 seconds, returning as soon as work arrives). For a one-time claim, use 5 and call only once. A repeat within 60 seconds of an empty result waits up to 240 seconds." },
         max_jobs: { type: "integer", minimum: 1, maximum: 20, description: "Max jobs to claim per poll (default 5)." },
         takeover: { type: "boolean", description: "Set true ONLY to explicitly replace a dead previous Relay tab." },
         relay_thread_id: { type: "string", description: "Optional override when _meta.threadId is absent." },
@@ -575,15 +575,13 @@ const toolDefs = [
     },
     handler: async (args, ctx) => {
       const { codexThreadId } = resolveCodexOrigin({ codex_thread_id: args.relay_thread_id }, ctx);
-      const waitSec = args.wait_sec === undefined ? 240 : args.wait_sec;
-      // Allow extra IPC time above the Broker's fixed 240-second continuous wait.
-      const timeoutMs = Number(waitSec) <= 10 ? (Number(waitSec) + 20) * 1000 : 260_000;
+      // The Broker may promote a short request to 240 seconds, so the IPC budget is the same for all requests.
       return await callBridge("codex_relay_receive", {
         relayThreadId: codexThreadId || null,
-        waitSec,
+        waitSec: args.wait_sec,
         maxJobs: args.max_jobs,
         takeover: Boolean(args.takeover),
-      }, { timeoutMs });
+      }, { timeoutMs: 260_000 });
     },
   },
   {

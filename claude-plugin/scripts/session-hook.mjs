@@ -11,9 +11,10 @@ try {
 } catch {}
 
 const sessionId = String(payload?.session_id || process.env.CLAUDE_CODE_SESSION_ID || "").trim();
-const eventName = String(payload?.hook_event_name || "SessionStart").trim();
+const eventName = String(payload?.hook_event_name || "").trim();
 
-if (!sessionId) {
+// Startup context may never reach a model turn. Leave the reply queued for maintenance or a prompt.
+if (!sessionId || eventName !== "UserPromptSubmit") {
   process.exit(0);
 }
 
@@ -74,7 +75,7 @@ if (replies.length === 0) {
 
 const header = online
   ? `以下为本会话离线/重启期间错过的跨端任务回报${remaining > 0 ? `（本次显示 ${replies.length} 条，另有 ${remaining} 条待下次提示补收）` : ""}：`
-  : "以下为 Agent Baton Broker 离线期间缓存的待收回报（Broker 重启后队列会自动清空）：";
+  : "以下是 Agent Baton Broker 离线期间的待收回报，只读显示，尚未确认：";
 
 const body = [header, ...replies.map((r) => r.text)].join("\n\n---\n\n");
 const out = JSON.stringify({
