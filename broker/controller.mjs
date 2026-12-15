@@ -316,6 +316,14 @@ function defaultRunAgentApi(subArgs, { projectId = null, env = process.env, time
   });
 }
 
+// Older brokers persisted 5 on every forward task, even without an explicit limit.
+// Interpret that default on read so existing conversations need no state rewrite.
+function agyFollowupLimit(task) {
+  const limit = task.maxAutoFollowups;
+  if (limit === 5 && !task.maxAutoFollowupsExplicit) return null;
+  return Number.isInteger(limit) ? limit : null;
+}
+
 function parseNewConversationId(stdout) {
   try {
     const parsed = JSON.parse(stdout);
@@ -3254,7 +3262,8 @@ export function createBridgeController({
             lastNotifiedStepIndex: -1,
             lastTerminalKey: null,
             autoFollowupCount: 0,
-            maxAutoFollowups: Number.isInteger(payload.maxAutoFollowups) ? payload.maxAutoFollowups : 5,
+            maxAutoFollowups: Number.isInteger(payload.maxAutoFollowups) ? payload.maxAutoFollowups : null,
+            maxAutoFollowupsExplicit: Number.isInteger(payload.maxAutoFollowups),
             lastReplySummary: null,
             pendingReplies: [],
             pendingAgyDeliveries: [],
@@ -3317,12 +3326,12 @@ export function createBridgeController({
           const model = payload.model ? String(payload.model).trim() : null;
           const now = new Date().toISOString();
 
-          // Reserve turn, baseline, cap slot, and route BEFORE invoking agentapi.
+          // Reserve turn, baseline, optional cap slot, and route BEFORE invoking agentapi.
           const reservation = await store.mutate((draft) => {
             const cur = draft.tasks[conversationId];
             if (cur) {
-              const maxAuto = cur.maxAutoFollowups ?? 5;
-              if (isAutoFollowup && (cur.autoFollowupCount || 0) >= maxAuto) {
+              const maxAuto = agyFollowupLimit(cur);
+              if (isAutoFollowup && maxAuto !== null && (cur.autoFollowupCount || 0) >= maxAuto) {
                 throw new Error(`Auto-followup cap reached (${cur.autoFollowupCount}/${maxAuto}) for conversation ${conversationId}. Have a human confirm or send a manual continuation.`);
               }
               const previous = structuredClone(cur);
@@ -3416,7 +3425,7 @@ export function createBridgeController({
                 lastNotifiedStepIndex: baselineStep,
                 lastTerminalKey: null,
                 autoFollowupCount: isAutoFollowup ? 1 : 0,
-                maxAutoFollowups: 5,
+                maxAutoFollowups: null,
                 lastReplySummary: null,
                 pendingReplies: [],
                 pendingAgyDeliveries: [],
@@ -3543,7 +3552,7 @@ export function createBridgeController({
           observedModel: info?.latestReply?.model || info?.lastModel || task.observedModel,
           originClaude: task.originClaude,
           autoFollowupCount: task.autoFollowupCount,
-          maxAutoFollowups: task.maxAutoFollowups,
+          maxAutoFollowups: agyFollowupLimit(task),
           pendingRepliesCount: Array.isArray(task.pendingReplies) ? task.pendingReplies.length : 0,
           transcriptPath: resolvedTp,
           latestReply: info?.latestReply ? {

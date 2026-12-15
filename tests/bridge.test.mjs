@@ -79,6 +79,54 @@ function testPipePath() {
     : path.join(os.tmpdir(), `agent-baton-test-${id}.sock`);
 }
 
+test("Antigravity follow-ups: no implicit cap for new, attached or persisted conversations", async (t) => {
+  const dir = tempDir("baton-agy-followups-");
+  const store = new TaskStore(path.join(dir, "tasks.json"));
+  const tab = crypto.randomUUID();
+  const sent = [];
+  const ctrl = createBridgeController({
+    store, maintenanceIntervalMs: 0, listProjects: () => [], log: () => {},
+    resolveTranscript: () => null, callLs: async () => ({}),
+    runAgentApi: async (args) => {
+      if (args[0] === "new-conversation") return { code: 0, stdout: JSON.stringify({ response: { newConversation: { conversationId: crypto.randomUUID() } } }) };
+      assert.equal(args[0], "send-message");
+      if (args.at(-1) === "fail") return { code: 1, stderr: "send failed" };
+      sent.push(args.at(-2));
+      return { code: 0, stdout: "" };
+    },
+  });
+  t.after(() => { ctrl.stopMaintenance(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const create = async (extra = {}) => (await ctrl.handleAction("new_task", { prompt: "start", claudeSessionId: tab, ...extra })).conversationId;
+  const follow = (conversationId, extra = {}) => ctrl.handleAction("send_message", { conversationId, claudeSessionId: tab, isAutoFollowup: true, prompt: "next", ...extra });
+  const status = conversationId => ctrl.handleAction("task_status", { conversationId });
+  await t.test("a completed legacy 5/5 task accepts the sixth turn, rolls back failures and counts manual resets", async () => {
+    const id = crypto.randomUUID();
+    await store.mutate(draft => { draft.tasks[id] = { conversationId: id, status: "completed", maxAutoFollowups: 5, autoFollowupCount: 5, turnSeq: 6 }; });
+    await follow(id);
+    assert.equal((await status(id)).maxAutoFollowups, null);
+    await assert.rejects(follow(id, { prompt: "fail" }), /send failed/);
+    assert.equal(store.getTask(id).autoFollowupCount, 6);
+    await follow(id, { isAutoFollowup: false });
+    assert.equal(store.getTask(id).autoFollowupCount, 0);
+  });
+  for (const kind of ["new", "attached"]) await t.test(kind, async () => {
+    const id = kind === "new" ? await create() : crypto.randomUUID();
+    for (let n = 0; n < 8; n++) await follow(id);
+    assert.equal(sent.filter(value => value === id).length, 8);
+    assert.equal((await status(id)).maxAutoFollowups, null);
+    assert.equal(store.getTask(id).autoFollowupCount, 8);
+  });
+  await t.test("an explicit broker limit still applies, even when set to five", async () => {
+    for (const maxAutoFollowups of [0, 1, 5]) {
+      const id = await create({ maxAutoFollowups });
+      for (let n = 0; n < maxAutoFollowups; n++) await follow(id);
+      await assert.rejects(follow(id), /Auto-followup cap reached/);
+      assert.equal((await status(id)).maxAutoFollowups, maxAutoFollowups);
+      assert.equal(sent.filter(value => value === id).length, maxAutoFollowups);
+    }
+  });
+});
+
 test("Routing: Claude never borrows an idle tab and never silently downgrades required work", async (t) => {
   const dir = tempDir("baton-route-");
   const sid = crypto.randomUUID(), relay = crypto.randomUUID(), origin = crypto.randomUUID();

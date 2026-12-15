@@ -4,6 +4,9 @@ All notable changes to Agent Baton. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+### Fixed
+- Automatic follow-ups to Antigravity no longer stop after five turns by default. Older records cannot distinguish a deliberately configured `5` from the old default, so the broker treats both as unlimited without rewriting the records. New explicit limits still apply, including `5`. Follow-ups to Claude are unchanged.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

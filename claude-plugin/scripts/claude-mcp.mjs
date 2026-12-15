@@ -172,7 +172,7 @@ if (isDirectRun) {
             },
             is_auto_followup: {
               type: "boolean",
-              description: "Set true only when replying automatically without new human input (enforces anti-loop cap).",
+              description: "Set true for automatic follow-ups without new human input. Antigravity has no default turn limit.",
             },
             auto_notify: {
               type: "boolean",

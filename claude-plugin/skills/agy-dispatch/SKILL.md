@@ -31,7 +31,7 @@ Use the `baton` MCP tools to collaborate with Antigravity Desktop as an independ
 3. **Follow up on an existing Antigravity conversation** (`agy_send_message`):
    - Reuse an existing active Antigravity conversation for follow-up questions in the same workstream instead of spawning redundant conversations.
    - Pass `conversation_id`, `prompt`, and `claude_session_id: "${CLAUDE_SESSION_ID}"`.
-   - If you are sending an automated follow-up triggered solely by an incoming Antigravity reply (without new user input), set `is_auto_followup: true` so the anti-loop cap applies.
+   - If you are sending an automated follow-up triggered solely by an incoming Antigravity reply (without new user input), set `is_auto_followup: true` to track consecutive automatic turns. There is no default Antigravity turn limit. Stop when the assigned work is complete.
 
 3b. **Sidebar-visible Claude sessions for Antigravity / Codex** (`bridge_relay_tab`):
    - A live dedicated `bridge_relay_tab` or an explicitly selected relay can request a new sidebar session. Register an otherwise idle tab once with `action: "set"`; no polling is needed. Never use a working or main-controller tab. Handoffs require a visible session by default. Ordinary work may report a background fallback. A proposal is not a created session; wait for binding.
